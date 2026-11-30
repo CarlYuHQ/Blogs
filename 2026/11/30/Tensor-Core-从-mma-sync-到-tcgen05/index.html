@@ -1,0 +1,456 @@
+<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="theme-color" content="#0078E7"><meta name="author" content="老于真的不老"><meta name="copyright" content="老于真的不老"><meta name="generator" content="Hexo 7.3.0"><meta name="theme" content="hexo-theme-yun"><title>Tensor Core 三代演进：从 mma.sync、wgmma 到 tcgen05 与 FP8 block scaling | 老于真的不老の随笔</title><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@900&amp;display=swap" media="print" onload="this.media='all'"><link rel="stylesheet" href="https://fastly.jsdelivr.net/npm/star-markdown-css@0.4.1/dist/yun/yun-markdown.min.css"><link rel="stylesheet" href="https://fastly.jsdelivr.net/npm/prism-theme-vars/base.css"><script src="https://fastly.jsdelivr.net/npm/scrollreveal/dist/scrollreveal.min.js" defer></script><script>function initScrollReveal() {
+  [".post-card",".markdown-body img"].forEach((target)=> {
+    ScrollReveal().reveal(target);
+  })
+}
+document.addEventListener("DOMContentLoaded", initScrollReveal);
+document.addEventListener("pjax:success", initScrollReveal);
+</script><link rel="icon" type="image/svg+xml" href="/Blogs/yun.svg"><link rel="mask-icon" href="/Blogs/yun.svg" color="#0078E7"><link rel="preload" href="/Blogs/css/hexo-theme-yun.css" as="style"><link rel="prefetch" href="/Blogs/js/sidebar.js" as="script"><link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin><link rel="preconnect" href="https://fastly.jsdelivr.net/npm/" crossorigin><script id="yun-config">
+    window.Yun = {}
+    window.CONFIG = {"hostname":"carlyuhq.github.io","root":"/Blogs/","title":"云游君的小站","version":"1.10.11","mode":"auto","copycode":true,"page":{"isPost":true},"i18n":{"placeholder":"搜索...","empty":"找不到您查询的内容: ${query}","hits":"找到 ${hits} 条结果","hits_time":"找到 ${hits} 条结果（用时 ${time} 毫秒）"},"anonymous_image":"https://cdn.yunyoujun.cn/img/avatar/none.jpg","say":{"api":"https://el-bot-api.vercel.app/api/words/young"},"fireworks":{"colors":null},"vendors":{"host":"https://fastly.jsdelivr.net/npm/","darken":"https://fastly.jsdelivr.net/npm/darken@1.5.0"}};
+  </script><link rel="stylesheet" href="/Blogs/css/hexo-theme-yun.css"><script src="/Blogs/js/hexo-theme-yun.js" type="module"></script><link rel="alternate" href="/Blogs/atom.xml" title="老于真的不老の随笔" type="application/atom+xml"><meta name="description" content="三代 Tensor Core 面对的其实是同一个问题：算力每代翻倍之后，怎么把数据及时送到计算单元面前。计算单元本身变化不大，一直是一个做 D &#x3D; A × B + C 的脉动阵列；真正不断翻新的是数据放在哪、谁发射指令、怎么同步、怎么摆放。本文沿 sm80 → sm90 → sm100 的路径，把 fragment、ldmatrix、descriptor、异步 proxy、TMEM、mbarrie">
+<meta property="og:type" content="article">
+<meta property="og:title" content="Tensor Core 三代演进：从 mma.sync、wgmma 到 tcgen05 与 FP8 block scaling">
+<meta property="og:url" content="https://carlyuhq.github.io/2026/11/30/Tensor-Core-%E4%BB%8E-mma-sync-%E5%88%B0-tcgen05/index.html">
+<meta property="og:site_name" content="老于真的不老の随笔">
+<meta property="og:description" content="三代 Tensor Core 面对的其实是同一个问题：算力每代翻倍之后，怎么把数据及时送到计算单元面前。计算单元本身变化不大，一直是一个做 D &#x3D; A × B + C 的脉动阵列；真正不断翻新的是数据放在哪、谁发射指令、怎么同步、怎么摆放。本文沿 sm80 → sm90 → sm100 的路径，把 fragment、ldmatrix、descriptor、异步 proxy、TMEM、mbarrie">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/tensor-core/fig-01.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/tensor-core/fig-02.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/tensor-core/fig-03.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/tensor-core/fig-04.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/tensor-core/fig-05.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/tensor-core/fig-06.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/tensor-core/fig-07.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/tensor-core/fig-08.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/tensor-core/fig-09.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/tensor-core/fig-10.png">
+<meta property="article:published_time" content="2026-11-30T12:30:00.000Z">
+<meta property="article:modified_time" content="2026-11-30T12:20:32.352Z">
+<meta property="article:author" content="老于真的不老">
+<meta property="article:tag" content="GPU">
+<meta property="article:tag" content="CUDA">
+<meta property="article:tag" content="Tensor Core">
+<meta property="article:tag" content="mma.sync">
+<meta property="article:tag" content="wgmma">
+<meta property="article:tag" content="tcgen05">
+<meta property="article:tag" content="TMEM">
+<meta property="article:tag" content="FP8">
+<meta property="article:tag" content="Block Scaling">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://carlyuhq.github.io/Blogs/images/posts/tensor-core/fig-01.png"><script>(function() {
+  if (CONFIG.mode !== 'auto') return
+  const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+  const setting = localStorage.getItem('darken-mode') || 'auto'
+  if (setting === 'dark' || (prefersDark && setting !== 'light'))
+    document.documentElement.classList.toggle('dark', true)
+})()</script></head><body><script src="https://code.iconify.design/2/2.1.1/iconify.min.js"></script><script>// Define global variable
+IconifyProviders = {
+  // Empty prefix: overwrite default API provider configuration
+  '': {
+    // Use custom API first, use Iconify public API as backup
+    resources: [
+        'https://api.iconify.design',
+    ],
+    // Wait for 1 second before switching API hosts
+    rotate: 1000,
+  },
+};</script><script defer src="https://fastly.jsdelivr.net/npm/animejs@latest"></script><script defer src="/Blogs/js/ui/fireworks.js" type="module"></script><canvas class="fireworks"></canvas><div class="container"><a class="sidebar-toggle hty-icon-button" id="menu-btn"><div class="hamburger hamburger--spin" type="button"><span class="hamburger-box"><span class="hamburger-inner"></span></span></div></a><div class="sidebar-toggle sidebar-overlay"></div><aside class="sidebar"><script src="/Blogs/js/sidebar.js" type="module"></script><ul class="sidebar-nav"><li class="sidebar-nav-item sidebar-nav-toc hty-icon-button sidebar-nav-active" data-target="post-toc-wrap" title="文章目录"><span class="icon iconify" data-icon="ri:list-ordered"></span></li><li class="sidebar-nav-item sidebar-nav-overview hty-icon-button" data-target="site-overview-wrap" title="站点概览"><span class="icon iconify" data-icon="ri:passport-line"></span></li></ul><div class="sidebar-panel" id="site-overview-wrap"><div class="site-info fix-top"><a class="site-author-avatar" href="/Blogs/about/" title="老于真的不老"><img width="96" loading="lazy" src="/Blogs/yun.png" alt="老于真的不老"></a><div class="site-author-name"><a href="/Blogs/about/">老于真的不老</a></div><span class="site-name">老于真的不老の随笔</span><sub class="site-subtitle">紫荆花开，岁月如歌</sub><div class="site-description">致我们终将逝去的青春</div></div><nav class="site-state"><a class="site-state-item hty-icon-button icon-home" href="/Blogs/" title="首页"><span class="site-state-item-icon"><span class="icon iconify" data-icon="ri:home-4-line"></span></span></a><div class="site-state-item"><a href="/Blogs/archives/" title="归档"><span class="site-state-item-icon"><span class="icon iconify" data-icon="ri:archive-line"></span></span><span class="site-state-item-count">4</span></a></div><div class="site-state-item"><a href="/Blogs/categories/" title="分类"><span class="site-state-item-icon"><span class="icon iconify" data-icon="ri:folder-2-line"></span></span><span class="site-state-item-count">1</span></a></div><div class="site-state-item"><a href="/Blogs/tags/" title="标签"><span class="site-state-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="site-state-item-count">24</span></a></div><a class="site-state-item hty-icon-button" target="_blank" rel="noopener" href="https://yun.yunyoujun.cn" title="文档"><span class="site-state-item-icon"><span class="icon iconify" data-icon="ri:settings-line"></span></span></a></nav><hr style="margin-bottom:0.5rem"><hr style="margin:0.5rem 1rem"><div class="links"><a class="links-item hty-icon-button" href="/Blogs/links/" title="我的小伙伴们" style="color:dodgerblue"><span class="icon iconify" data-icon="ri:genderless-line"></span></a></div><br><a class="links-item hty-icon-button" id="toggle-mode-btn" href="javascript:;" title="Mode" style="color: #f1cb64"><span class="icon iconify" data-icon="ri:contrast-2-line"></span></a></div><div class="sidebar-panel sidebar-panel-active" id="post-toc-wrap"><div class="post-toc"><div class="post-toc-content"><ol class="toc"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%BA%E4%BB%80%E4%B9%88%E9%9C%80%E8%A6%81-Tensor-Core"><span class="toc-number">1.</span> <span class="toc-text">为什么需要 Tensor Core</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E6%9D%A1-mma-%E6%8C%87%E4%BB%A4%E4%B8%8E%E5%AE%83%E7%9A%84%E8%AE%A1%E7%AE%97%E5%BC%BA%E5%BA%A6"><span class="toc-number">2.</span> <span class="toc-text">一条 mma 指令与它的计算强度</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E4%BB%A3%E7%A1%AC%E4%BB%B6%E7%9A%84%E5%90%8C%E4%B8%80%E4%B8%AA%E9%97%AE%E9%A2%98%E4%B8%8E%E5%90%84%E8%87%AA%E7%AD%94%E6%A1%88"><span class="toc-number">3.</span> <span class="toc-text">三代硬件的同一个问题与各自答案</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#sm80%EF%BC%9Afragment%E3%80%81ldmatrix-%E4%B8%8E-mma-sync"><span class="toc-number">4.</span> <span class="toc-text">sm80：fragment、ldmatrix 与 mma.sync</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E6%93%8D%E4%BD%9C%E6%95%B0%E5%85%A8%E5%9C%A8%E5%AF%84%E5%AD%98%E5%99%A8"><span class="toc-number">4.1.</span> <span class="toc-text">操作数全在寄存器</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#fragment-%E5%B8%83%E5%B1%80"><span class="toc-number">4.2.</span> <span class="toc-text">fragment 布局</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E8%A1%8C%E8%B7%A8%E5%BA%A6%E3%80%81bank-group-%E4%B8%8E-swizzle"><span class="toc-number">4.3.</span> <span class="toc-text">行跨度、bank group 与 swizzle</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#sm90%EF%BC%9Awgmma%E3%80%81%E5%BC%82%E6%AD%A5%E4%B8%8E-proxy"><span class="toc-number">5.</span> <span class="toc-text">sm90：wgmma、异步与 proxy</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E4%B8%BA%E4%BB%80%E4%B9%88%E5%BF%85%E9%A1%BB%E6%8A%8A%E6%93%8D%E4%BD%9C%E6%95%B0%E7%A7%BB%E5%87%BA%E5%AF%84%E5%AD%98%E5%99%A8"><span class="toc-number">5.1.</span> <span class="toc-text">为什么必须把操作数移出寄存器</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#wgmma-%E4%B8%8E-warpgroup"><span class="toc-number">5.2.</span> <span class="toc-text">wgmma 与 warpgroup</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#generic-proxy-%E4%B8%8E-async-proxy"><span class="toc-number">5.3.</span> <span class="toc-text">generic proxy 与 async proxy</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E7%94%9F%E5%91%BD%E5%91%A8%E6%9C%9F%E4%B8%8E%E4%BA%94%E6%9D%A1%E8%A7%84%E5%88%99"><span class="toc-number">5.4.</span> <span class="toc-text">生命周期与五条规则</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#descriptor%E3%80%81core-matrix-%E4%B8%8E-swizzle"><span class="toc-number">5.5.</span> <span class="toc-text">descriptor、core matrix 与 swizzle</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#sm100%EF%BC%9ATMEM%E3%80%81tcgen05-%E4%B8%8E-mbarrier"><span class="toc-number">6.</span> <span class="toc-text">sm100：TMEM、tcgen05 与 mbarrier</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#wgmma-%E9%81%97%E7%95%99%E7%9A%84%E4%B8%A4%E4%B8%AA%E9%97%AE%E9%A2%98"><span class="toc-number">6.1.</span> <span class="toc-text">wgmma 遗留的两个问题</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#TMEM"><span class="toc-number">6.2.</span> <span class="toc-text">TMEM</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%8D%95%E7%BA%BF%E7%A8%8B%E5%8F%91%E5%B0%84"><span class="toc-number">6.3.</span> <span class="toc-text">单线程发射</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#mbarrier-%E4%B8%8E-pipeline"><span class="toc-number">6.4.</span> <span class="toc-text">mbarrier 与 pipeline</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%89%E4%BB%A3%E5%AF%B9%E6%AF%94%E4%B8%8E%E6%95%B0%E6%8D%AE%E9%80%9A%E8%B7%AF"><span class="toc-number">7.</span> <span class="toc-text">三代对比与数据通路</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BD%8E%E7%B2%BE%E5%BA%A6%EF%BC%9AFP8-%E4%B8%8E-block-scaling"><span class="toc-number">8.</span> <span class="toc-text">低精度：FP8 与 block scaling</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E4%B8%BA%E4%BB%80%E4%B9%88%E7%BB%A7%E7%BB%AD%E9%99%8D%E4%BD%8D%E6%95%B0"><span class="toc-number">8.1.</span> <span class="toc-text">为什么继续降位数</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#block-scaling-%E7%9A%84%E6%95%B0%E5%AD%A6%E7%BA%A6%E6%9D%9F"><span class="toc-number">8.2.</span> <span class="toc-text">block scaling 的数学约束</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#FP8-%E7%B4%AF%E5%8A%A0%E7%9A%84%E7%B2%BE%E5%BA%A6%E6%8D%9F%E5%A4%B1%E4%B8%8E-promotion"><span class="toc-number">8.3.</span> <span class="toc-text">FP8 累加的精度损失与 promotion</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E7%A1%AC%E4%BB%B6%E5%8F%8D%E9%87%8F%E5%8C%96%E4%B8%8E%E6%89%93%E5%8C%85%E6%A0%BC%E5%BC%8F"><span class="toc-number">8.4.</span> <span class="toc-text">硬件反量化与打包格式</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%AD%98%E5%82%A8%E9%87%8F%E5%8C%96%E4%B8%8E%E8%AE%A1%E7%AE%97%E9%87%8F%E5%8C%96"><span class="toc-number">8.5.</span> <span class="toc-text">存储量化与计算量化</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%80%BB%E7%BB%93"><span class="toc-number">9.</span> <span class="toc-text">总结</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%BB%B6%E4%BC%B8%E9%98%85%E8%AF%BB"><span class="toc-number">10.</span> <span class="toc-text">延伸阅读</span></a></li></ol></div></div></div></aside><main class="sidebar-translate" id="content"><div id="post"><article class="hty-card post-block" itemscope itemtype="https://schema.org/Article" style="--smc-primary:#0078E7;"><link itemprop="mainEntityOfPage" href="https://carlyuhq.github.io/Blogs/2026/11/30/Tensor-Core-%E4%BB%8E-mma-sync-%E5%88%B0-tcgen05/"><span hidden itemprop="author" itemscope itemtype="https://schema.org/Person"><meta itemprop="name" content="老于真的不老"><meta itemprop="description"></span><span hidden itemprop="publisher" itemscope itemtype="https://schema.org/Organization"><meta itemprop="name" content="老于真的不老の随笔"></span><header class="post-header"><h1 class="post-title" itemprop="name headline">Tensor Core 三代演进：从 mma.sync、wgmma 到 tcgen05 与 FP8 block scaling</h1><div class="post-meta"><div class="post-time"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:calendar-line"></span></span> <time title="创建时间：2026-11-30 20:30:00" itemprop="dateCreated datePublished" datetime="2026-11-30T20:30:00+08:00">2026-11-30</time></div><div class="post-classify"><span class="post-category"> <span class="post-meta-item-icon" style="margin-right:3px;"><span class="icon iconify" data-icon="ri:folder-line"></span></span><span itemprop="about" itemscope itemtype="https://schema.org/Thing"><a class="category-item" href="/Blogs/categories/%E6%8A%80%E6%9C%AF%E7%AC%94%E8%AE%B0/" style="--text-color:var(--hty-text-color)" itemprop="url" rel="index"><span itemprop="text">技术笔记</span></a></span></span><span class="post-tag"><span class="post-meta-divider">-</span><a class="tag-item" href="/Blogs/tags/GPU/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">GPU</span></a><a class="tag-item" href="/Blogs/tags/CUDA/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">CUDA</span></a><a class="tag-item" href="/Blogs/tags/Tensor-Core/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">Tensor Core</span></a><a class="tag-item" href="/Blogs/tags/mma-sync/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">mma.sync</span></a><a class="tag-item" href="/Blogs/tags/wgmma/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">wgmma</span></a><a class="tag-item" href="/Blogs/tags/tcgen05/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">tcgen05</span></a><a class="tag-item" href="/Blogs/tags/TMEM/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">TMEM</span></a><a class="tag-item" href="/Blogs/tags/FP8/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">FP8</span></a><a class="tag-item" href="/Blogs/tags/Block-Scaling/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">Block Scaling</span></a></span></div></div></header><section class="post-body" itemprop="articleBody"><div class="post-content markdown-body"><p>三代 Tensor Core 面对的其实是同一个问题：算力每代翻倍之后，怎么把数据及时送到计算单元面前。计算单元本身变化不大，一直是一个做 <code>D = A × B + C</code> 的脉动阵列；真正不断翻新的是<strong>数据放在哪、谁发射指令、怎么同步、怎么摆放</strong>。本文沿 sm80 → sm90 → sm100 的路径，把 fragment、ldmatrix、descriptor、异步 proxy、TMEM、mbarrier 串成一条线，最后落到 FP8 &#x2F; FP4 与 block scaling 上。</p>
+<span id="more"></span>
+
+<h2 id="为什么需要-Tensor-Core"><a href="#为什么需要-Tensor-Core" class="headerlink" title="为什么需要 Tensor Core"></a>为什么需要 Tensor Core</h2><p>先看朴素 FP32 GEMM：内层每一步读 2 个 <code>fp32</code>（8 字节），做 1 次 FMA（2 FLOP），计算强度只有 <code>0.25 FLOP/byte</code>。</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">0.25 FLOP/byte × 2.0 TB/s = 0.5 TFLOPS   → 只有 fp32 峰值的 2.6%</span><br><span class="line">A100 fp32 机器平衡点        = 19.5 TFLOPS / 2.0 TB/s   = 9.75  FLOP/byte</span><br><span class="line">A100 fp16 TC 机器平衡点     = 312  TFLOPS / 2.0 TB/s   = 156   FLOP/byte</span><br></pre></td></tr></table></figure>
+
+<p>瓶颈不在计算速度，而在<strong>数据供给</strong>：每个元素只用一次就丢弃，没有任何复用。矩阵乘天然适合硬件加速（深度学习里最重要的计算形态），但把整个 tensor 交给硬件、算完再返回，中间无法做任何处理，CUDA core 与访存都会闲置。所以设计成固定形状的小块：一个用硬件算 <code>D = A × B + C</code> 的单元，A&#x2F;B&#x2F;C 形状固定且很小 —— 这就是 Tensor Core。</p>
+<h2 id="一条-mma-指令与它的计算强度"><a href="#一条-mma-指令与它的计算强度" class="headerlink" title="一条 mma 指令与它的计算强度"></a>一条 mma 指令与它的计算强度</h2><p><img src="/Blogs/images/posts/tensor-core/fig-01.png" alt="mma 与 ffma 的计算强度对比" loading="lazy"></p>
+<p>把限定符竖起来看一条 PTX 指令：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line">mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32</span><br><span class="line">mma        = Matrix Multiply-Accumulate</span><br><span class="line">sync       = 执行前隐含一次 warp 同步</span><br><span class="line">aligned    = warp 内 32 线程必须同时执行，否则未定义行为</span><br><span class="line">m16n8k16   = A 是 16×16，B 是 8×16，K 维 16</span><br><span class="line">row.col    = A 行主序、B 列主序，本质是让 K 维连续</span><br><span class="line">f32.f16.f16.f32 = D/A/B/C：操作数 fp16，累加 fp32</span><br></pre></td></tr></table></figure>
+
+<p>对 <code>m16n8k16</code>，MAC 数是 <code>16×8×16 = 2048</code>，即 <code>4096 FLOP</code>；读 A <code>16×16×2B = 512B</code>、读 B <code>16×8×2B = 256B</code>、写 D <code>16×8×4B = 512B</code>，共 <code>1280B</code>：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">4096 / 1280 = 3.2 FLOP/byte     （CUDA core 的 ffma 只有 0.125）</span><br></pre></td></tr></table></figure>
+
+<p>也就是一条指令把计算强度抬高约 <strong>26 倍</strong>。继续增大 MNK 还能提高计算强度，但输入压力随之增大、tile 需要更多存放空间 —— 这正是后续几代硬件改动的直接动因。</p>
+<p>A100 的 FP16 峰值可以这样推出来（HMMA 延迟 8 cycle，GA100 每 SM 4 个子分区各 1 组 Tensor Core，共 108 SM，boost 1.41 GHz）：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">4096 FLOP / 8 cycle = 512 FLOP/cycle/子分区</span><br><span class="line">× 4 子分区          = 2048 FLOP/cycle/SM</span><br><span class="line">× 108 SM            = 221184 FLOP/cycle</span><br><span class="line">× 1.41 GHz          ≈ 311.9 TFLOPS</span><br></pre></td></tr></table></figure>
+
+<p>机器平衡点 <code>312 / 2.0 = 156 FLOP/byte</code>，而单条 mma 只有 <code>3.2</code> —— <strong>相差约 50 倍</strong>。整篇文章后面的所有机制，都是在补这 50 倍的数据供给差距。</p>
+<h2 id="三代硬件的同一个问题与各自答案"><a href="#三代硬件的同一个问题与各自答案" class="headerlink" title="三代硬件的同一个问题与各自答案"></a>三代硬件的同一个问题与各自答案</h2><p><img src="/Blogs/images/posts/tensor-core/fig-02.png" alt="三代 Tensor Core 的瓶颈与对策" loading="lazy"></p>
+<table>
+<thead>
+<tr>
+<th>代际</th>
+<th>FP16 dense</th>
+<th>上一代留下的问题</th>
+<th>这一代的方案</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>sm80 Ampere &#x2F; A100</td>
+<td>312 TFLOPS</td>
+<td>A&#x2F;B&#x2F;C&#x2F;D 全在寄存器，每个线程自己算地址取数</td>
+<td>fragment、ldmatrix、swizzle</td>
+</tr>
+<tr>
+<td>sm90 Hopper &#x2F; H100</td>
+<td>990 TFLOPS</td>
+<td>寄存器带宽不够，TC 计算时 CUDA core 空闲</td>
+<td>descriptor、异步 wgmma、TMA、mbarrier</td>
+</tr>
+<tr>
+<td>sm100 Blackwell &#x2F; B200</td>
+<td>2250 TFLOPS</td>
+<td>累加器占用大量寄存器，发射指令不需要线程参与</td>
+<td>TMEM、单线程发射、2-CTA</td>
+</tr>
+</tbody></table>
+<p>NVIDIA 每代算力至少翻倍，但数据搬运跟不上；H100 &#x2F; B200 的计算单元变化不大，都是 <code>D = A × B + C</code> 的脉动阵列。为了喂饱它，产生了一整串概念：<code>fragment → ldmatrix → swizzle → descriptor → TMA → TMEM</code>。</p>
+<h2 id="sm80：fragment、ldmatrix-与-mma-sync"><a href="#sm80：fragment、ldmatrix-与-mma-sync" class="headerlink" title="sm80：fragment、ldmatrix 与 mma.sync"></a>sm80：fragment、ldmatrix 与 mma.sync</h2><h3 id="操作数全在寄存器"><a href="#操作数全在寄存器" class="headerlink" title="操作数全在寄存器"></a>操作数全在寄存器</h3><p><code>mma.sync</code> 由 1 个 warp 的 32 线程协作，A&#x2F;B&#x2F;C&#x2F;D 都是 fragment。从每个线程眼里看，一条 <code>m16n8k16</code> 需要：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line">.reg .f16 %Ra&lt;4&gt;, %Rb&lt;2&gt;;</span><br><span class="line">.reg .f32 %Rc&lt;4&gt;, %Rd&lt;4&gt;;</span><br><span class="line">mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32</span><br><span class="line">    &#123;%Rd0, %Rd1, %Rd2, %Rd3&#125;,   // D</span><br><span class="line">    &#123;%Ra0, %Ra1, %Ra2, %Ra3&#125;,   // A</span><br><span class="line">    &#123;%Rb0, %Rb1&#125;,               // B</span><br><span class="line">    &#123;%Rc0, %Rc1, %Rc2, %Rc3&#125;;   // C</span><br></pre></td></tr></table></figure>
+
+<p>即每线程 <code>4</code> 个 D、<code>4</code> 个 A、<code>2</code> 个 B、<code>4</code> 个 C。整个矩阵的元素总数 D&#x2F;A&#x2F;B&#x2F;C &#x3D; <code>128 / 256 / 128 / 128</code>，由 warp 的 32 个线程分摊；一个 32-bit 寄存器可以打包两个 fp16。</p>
+<p><strong>Tensor Core 编程的核心问题，就是如何为它准备数据</strong>：看懂 fragment 图，用好脚手架。</p>
+<h3 id="fragment-布局"><a href="#fragment-布局" class="headerlink" title="fragment 布局"></a>fragment 布局</h3><p><img src="/Blogs/images/posts/tensor-core/fig-03.png" alt="A 矩阵的 fragment 布局" loading="lazy"></p>
+<p>fragment 图分成四个象限，每个标签横跨两列；格子里是持有该元素的 lane 编号。从图上能读出 A 的地址公式：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">gid = lane &gt;&gt; 2</span><br><span class="line">tig = lane &amp; 3</span><br><span class="line">row = gid + 8 * (r &amp; 1)        // r&amp;1 决定上/下半区</span><br><span class="line">col = 2 * tig + 8 * (r &gt;&gt; 1)   // r&gt;&gt;1 决定左/右半区</span><br></pre></td></tr></table></figure>
+
+<p>B 只有 2 个寄存器（<code>8×16 = 128</code> 元素，32 lane 各 4 个）：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">n = lane &gt;&gt; 2</span><br><span class="line">k = 2 * (lane &amp; 3) + 8 * r</span><br></pre></td></tr></table></figure>
+
+<p>手工计算每个线程的地址繁琐且容易出错，<code>ldmatrix</code> 把这一步交给硬件：每个 lane 提供的是一个 <code>8×8</code> 小矩阵<strong>某一行的首地址</strong>，不是自己期望拿到的元素地址。</p>
+<figure class="highlight cpp"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br></pre></td><td class="code"><pre><span class="line"><span class="function">__device__ <span class="type">uint32_t</span> <span class="title">smem_u32</span><span class="params">(<span class="type">const</span> <span class="type">void</span>* p)</span> </span>&#123;</span><br><span class="line">    <span class="keyword">return</span> <span class="keyword">static_cast</span>&lt;<span class="type">uint32_t</span>&gt;(__cvta_generic_to_shared(p));</span><br><span class="line">&#125;</span><br><span class="line"><span class="comment">// lane 0-7 左上象限，8-15 左下，16-23 右上，24-31 右下</span></span><br><span class="line"><span class="type">int</span> row = lane &amp; <span class="number">15</span>;</span><br><span class="line"><span class="type">int</span> col = (lane &gt;&gt; <span class="number">4</span>) * <span class="number">8</span>;</span><br><span class="line"><span class="type">uint32_t</span> addr = <span class="built_in">smem_u32</span>(&amp;sA[row * <span class="number">16</span> + col]);</span><br><span class="line"><span class="function"><span class="keyword">asm</span> <span class="title">volatile</span><span class="params">(</span></span></span><br><span class="line"><span class="params"><span class="function">    <span class="string">&quot;ldmatrix.sync.aligned.m8n8.x4.shared.b16 &#123;%0,%1,%2,%3&#125;, [%4];&quot;</span></span></span></span><br><span class="line"><span class="params"><span class="function">    : <span class="string">&quot;=r&quot;</span>(a[<span class="number">0</span>]), <span class="string">&quot;=r&quot;</span>(a[<span class="number">1</span>]), <span class="string">&quot;=r&quot;</span>(a[<span class="number">2</span>]), <span class="string">&quot;=r&quot;</span>(a[<span class="number">3</span>])</span></span></span><br><span class="line"><span class="params"><span class="function">    : <span class="string">&quot;r&quot;</span>(addr))</span></span>;</span><br></pre></td></tr></table></figure>
+
+<p>三个容易踩的点：地址语义反直觉；四个小矩阵按什么次序填进去，就按什么次序回到 <code>&#123;a0,a1,a2,a3&#125;</code>；<strong>它不会帮你消除 bank conflict</strong>，只负责把数据摆成 fragment 的形状。</p>
+<h3 id="行跨度、bank-group-与-swizzle"><a href="#行跨度、bank-group-与-swizzle" class="headerlink" title="行跨度、bank group 与 swizzle"></a>行跨度、bank group 与 swizzle</h3><p><img src="/Blogs/images/posts/tensor-core/fig-04.png" alt="行跨度对 ldmatrix 的影响" loading="lazy"></p>
+<p><code>ldmatrix.x4</code> 一次搬 <code>32 lane × 16B = 512B</code>，shared memory 带宽 <code>128B/cycle</code>，理论下限 <code>4 cycle</code>。shared memory 有 32 个 bank、每个 4B，一个 <code>16B</code> 对齐单元占 4 个 bank，合称一个 bank group。</p>
+<table>
+<thead>
+<tr>
+<th>行跨度</th>
+<th>bank step</th>
+<th>结果</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>32B</code>（16×16 fp16 tile）</td>
+<td><code>32/4 = 8</code> banks</td>
+<td>lane 0-15 落在 group 0&#x2F;8&#x2F;16&#x2F;24，16-31 落在 4&#x2F;12&#x2F;20&#x2F;28，分布打散</td>
+</tr>
+<tr>
+<td><code>128B</code>（64×64 fp16 分块）</td>
+<td><code>128/4 = 32 ≡ 0</code></td>
+<td>所有行都从同一组 bank 起，冲突严重</td>
+</tr>
+</tbody></table>
+<p>解决方式是 swizzle：把地址位中的 row 与 bank group 做 XOR 映射，让不同行错开 bank group；<code>128B</code> &#x2F; <code>64B</code> &#x2F; <code>32B</code> 三档 swizzle 模式对应不同粒度的重排。</p>
+<h2 id="sm90：wgmma、异步与-proxy"><a href="#sm90：wgmma、异步与-proxy" class="headerlink" title="sm90：wgmma、异步与 proxy"></a>sm90：wgmma、异步与 proxy</h2><h3 id="为什么必须把操作数移出寄存器"><a href="#为什么必须把操作数移出寄存器" class="headerlink" title="为什么必须把操作数移出寄存器"></a>为什么必须把操作数移出寄存器</h3><p><code>mma.m16n8k16</code> 每条指令读 <code>A4 + B2 + C4 = 10 reg × 32 lane × 4B = 1280B</code>，写 <code>D 4 reg × 32 lane × 4B = 512B</code>；摊到 8 cycle 是 <code>160B/cycle</code> 读、<code>64B/cycle</code> 写。要让 Tensor Core 性能翻倍，寄存器读写带宽也要翻倍到 <code>320 / 128 B/cycle</code> —— 寄存器是最贵的资源，代际之间做不到。出路只有三条：</p>
+<ul>
+<li>提高每次读取的复用率，即增大 tile；</li>
+<li>让操作数不经过寄存器，A&#x2F;B 放到 shared memory；</li>
+<li>Tensor Core 计算时 CUDA core 空闲，让两者并行工作（改成异步）。</li>
+</ul>
+<h3 id="wgmma-与-warpgroup"><a href="#wgmma-与-warpgroup" class="headerlink" title="wgmma 与 warpgroup"></a>wgmma 与 warpgroup</h3><p><img src="/Blogs/images/posts/tensor-core/fig-05.png" alt="wgmma 指令与操作数" loading="lazy"></p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line">wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16</span><br><span class="line">    &#123;d0, d1, ..., d31&#125;,   // D: 64×64 f32，32 个寄存器/线程</span><br><span class="line">    a_desc,               // A: 64×16，64-bit descriptor 指向 smem</span><br><span class="line">    b_desc,               // B: 16×64</span><br><span class="line">    scale_d,              // 1 → D = A×B + D；0 → D = A×B</span><br><span class="line">    1, 1,                 // imm-scale-a / imm-scale-b：整体取正负</span><br><span class="line">    0, 0;                 // imm-trans-a / imm-trans-b：是否转置</span><br></pre></td></tr></table></figure>
+
+<p>一条 <code>wgmma</code> 驱动整个 SM 的 4 组 Tensor Core：<code>1 warpgroup = 4 warp = 128 线程</code>，每个 warp 仍分到 16 行，合起来 <code>M = 64</code>。A&#x2F;B 留在 SMEM、通过 descriptor 描述，D 仍在寄存器。</p>
+<p>限制也很硬：必须 <code>-arch=sm_90a</code>（末尾的 <code>a</code> 不能少），不向前兼容，Blackwell 不支持；<code>m64n256</code> 时每线程要 <code>256/2 = 128</code> 个 f32 寄存器，而单线程上限是 255。</p>
+<h3 id="generic-proxy-与-async-proxy"><a href="#generic-proxy-与-async-proxy" class="headerlink" title="generic proxy 与 async proxy"></a>generic proxy 与 async proxy</h3><p>同一块 shared memory 有两条独立访问路径，默认互不可见：</p>
+<table>
+<thead>
+<tr>
+<th>proxy</th>
+<th>承载</th>
+<th>让对方可见的办法</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>generic</td>
+<td>普通 <code>ld/st</code>、CUDA core 计算、<code>st.shared</code></td>
+<td><code>fence.proxy.async.shared::cta</code> + <code>__syncthreads()</code></td>
+</tr>
+<tr>
+<td>async</td>
+<td>TMA（<code>cp.async.bulk</code>）、wgmma 读 A&#x2F;B、tcgen05</td>
+<td>mbarrier 的 acquire 语义</td>
+</tr>
+</tbody></table>
+<p>A&#x2F;B 由普通 <code>st.shared</code> 写入时，wgmma 默认看不见；由 TMA 写入时同属 async proxy，天然可见，只需 mbarrier。累加器 D 被 CUDA core 改过之后，下一轮 wgmma 之前必须重新 <code>wgmma.fence</code>。</p>
+<h3 id="生命周期与五条规则"><a href="#生命周期与五条规则" class="headerlink" title="生命周期与五条规则"></a>生命周期与五条规则</h3><p><img src="/Blogs/images/posts/tensor-core/fig-06.png" alt="wgmma 的生命周期与 commit&#x2F;wait 窗口" loading="lazy"></p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">wgmma.fence           // 使 generic proxy 对累加器的修改对 wgmma 可见</span><br><span class="line">mma_async × N         // 沿 K 累加到同一个 D，持续计算、不需要线程参与</span><br><span class="line">commit_group          // 把已发射的指令打包成组</span><br><span class="line">wait_group N          // 阻塞到未完成组 ≤ N</span><br></pre></td></tr></table></figure>
+
+<p><code>commit</code> 到 <code>wait</code> 之间的窗口不要空等：这段时间正好执行上一个 tile 的 epilogue，或 FP8 的 promotion。常见分工是一个 warpgroup 专职发 TMA（producer），另外一两个专职发 wgmma（consumer）。</p>
+<p>五条使用规则（违反即未定义行为）：</p>
+<ul>
+<li>从发射到对应 wait 完成，不能读写累加器 D；</li>
+<li>wait 完成前，不能改 wgmma 正在读的那块 shared memory（沿 K 多级缓冲时最容易踩）；</li>
+<li>A&#x2F;B 由普通 <code>st.shared</code> 写入，需要 <code>fence.proxy.async</code> + <code>__syncthreads()</code>；</li>
+<li>A&#x2F;B 由 TMA 写入，只需 mbarrier，不用额外 fence；</li>
+<li>CUDA core 改过 D 之后，下一轮 wgmma 前必须重新 fence。</li>
+</ul>
+<p>实际写代码时看到的大多是 ptxas warning：它会替你把 wgmma 串行化，程序仍正确，但性能塌掉。</p>
+<h3 id="descriptor、core-matrix-与-swizzle"><a href="#descriptor、core-matrix-与-swizzle" class="headerlink" title="descriptor、core matrix 与 swizzle"></a>descriptor、core matrix 与 swizzle</h3><p>descriptor 告诉硬件「数据已按固定格式（canonical layout）摆放」。布局基本单位是 <strong>core matrix &#x3D; 8 行 × 16 字节</strong>；令 <code>T = 128 / sizeof_bits(元素)</code>，fp16 是 8 个一组、fp8 是 16 个一组，格子与数据类型无关。</p>
+<p>平铺需要两个方向的步长：<strong>LBO</strong>（leading dimension byte offset）与 <strong>SBO</strong>（stride dimension byte offset），加上起始地址、swizzle 模式、base offset，刚好装进 64 位：</p>
+<figure class="highlight cpp"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">union</span> <span class="title class_">GmmaDescriptor</span> &#123;</span><br><span class="line">    <span class="type">uint64_t</span> desc_;</span><br><span class="line">    <span class="keyword">struct</span> &#123;</span><br><span class="line">        <span class="type">uint16_t</span> start_address_      : <span class="number">14</span>, : <span class="number">2</span>;  <span class="comment">// bit 0-13: smem 起始地址 &gt;&gt; 4</span></span><br><span class="line">        <span class="type">uint16_t</span> leading_byte_offset_: <span class="number">14</span>, : <span class="number">2</span>;  <span class="comment">// bit 16-29: LBO &gt;&gt; 4</span></span><br><span class="line">        <span class="type">uint16_t</span> stride_byte_offset_ : <span class="number">14</span>, : <span class="number">2</span>;  <span class="comment">// bit 32-45: SBO &gt;&gt; 4</span></span><br><span class="line">        <span class="type">uint8_t</span>  : <span class="number">1</span>, base_offset_   : <span class="number">3</span>, : <span class="number">4</span>;  <span class="comment">// bit 49-51: swizzle 基偏移</span></span><br><span class="line">        <span class="type">uint8_t</span>  : <span class="number">6</span>, layout_type_   : <span class="number">2</span>;       <span class="comment">// bit 62-63: 0=无 1=128B 2=64B 3=32B</span></span><br><span class="line">    &#125; bitfield;</span><br><span class="line">&#125;;</span><br></pre></td></tr></table></figure>
+
+<p>所有字节值填进字段前都要右移 4 位（地址与偏移必须 16B 对齐，低 4 位恒为 0）。canonical layout 有「先 M 后 K」与「先 K 后 M」两种摆法。swizzle 的地址位映射把 <code>row</code>、<code>bank group</code>、<code>offset</code> 三段重新组合，让原本全部落在同一 bank group 的请求分散到 8 组。</p>
+<h2 id="sm100：TMEM、tcgen05-与-mbarrier"><a href="#sm100：TMEM、tcgen05-与-mbarrier" class="headerlink" title="sm100：TMEM、tcgen05 与 mbarrier"></a>sm100：TMEM、tcgen05 与 mbarrier</h2><h3 id="wgmma-遗留的两个问题"><a href="#wgmma-遗留的两个问题" class="headerlink" title="wgmma 遗留的两个问题"></a>wgmma 遗留的两个问题</h3><p>wgmma 解决了 scaling、CUDA core 与 Tensor Core 的 overlap、FP8 计算支持，但留下：</p>
+<ul>
+<li>累加器仍在寄存器里，占用大量寄存器，且对这些寄存器的操作会引发 wgmma 串行化；</li>
+<li>发射一条 wgmma 仍需 warpgroup 的 128 个线程共同执行，而 Tensor Core 本身并不需要线程参与计算。</li>
+</ul>
+<h3 id="TMEM"><a href="#TMEM" class="headerlink" title="TMEM"></a>TMEM</h3><p>每 SM <code>256KB</code> 的 TMEM，组织成 <code>128 lane × 512 column</code>，每格 32-bit。<code>m128n256</code> 的累加器占 <code>128 lane × 256 col</code>，<strong>恰好半个 TMEM</strong>，因此适合 double buffer：Tensor Core 不必等累加器搬走就能继续计算。</p>
+<h3 id="单线程发射"><a href="#单线程发射" class="headerlink" title="单线程发射"></a>单线程发射</h3><p><img src="/Blogs/images/posts/tensor-core/fig-07.png" alt="tcgen05.mma 指令" loading="lazy"></p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">tcgen05.mma.cta_group::1.kind::mxf8f6f4</span><br><span class="line">    [taddr_d], [taddr_a], b_desc, idesc, [tmem_sfa], [tmem_sfb], p;</span><br></pre></td></tr></table></figure>
+
+<p>不再需要 <code>.sync.aligned</code>，单个线程就能发；<code>cta_group::1/2</code> 支持两个 CTA 共同计算一条 MMA；<code>kind</code> 是粗粒度类型类，精确类型由 <code>idesc</code> 决定。</p>
+<table>
+<thead>
+<tr>
+<th>kind</th>
+<th>操作数类型</th>
+<th>K (dense)</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>f16</code></td>
+<td>fp16 &#x2F; bf16</td>
+<td>16</td>
+</tr>
+<tr>
+<td><code>tf32</code></td>
+<td>tf32</td>
+<td>8</td>
+</tr>
+<tr>
+<td><code>i8</code></td>
+<td>s8 &#x2F; u8</td>
+<td>32</td>
+</tr>
+<tr>
+<td><code>f8f6f4</code></td>
+<td>e4m3 &#x2F; e5m2 &#x2F; e3m2 &#x2F; e2m3 &#x2F; e2m1</td>
+<td>32</td>
+</tr>
+<tr>
+<td><code>mxf8f6f4</code></td>
+<td>同上，外加硬件 block scaling</td>
+<td>32</td>
+</tr>
+<tr>
+<td><code>mxf4</code> &#x2F; <code>mxf4nvf4</code></td>
+<td>fp4，外加硬件 block scaling</td>
+<td>64</td>
+</tr>
+</tbody></table>
+<p>带 <code>mx</code> 前缀的类别，scale factor 由硬件读取并反量化，不需要 CUDA core 参与。<code>idesc</code> 是 32 位运行时构造的 instruction descriptor，位域包含 D 类型、A&#x2F;B 类型、取负&#x2F;转置、以 8 为单位的 N、以 16 为单位的 M。</p>
+<h3 id="mbarrier-与-pipeline"><a href="#mbarrier-与-pipeline" class="headerlink" title="mbarrier 与 pipeline"></a>mbarrier 与 pipeline</h3><p>mbarrier 是 shared memory 里的一个 64 位对象，包含只增的 phase（只看奇偶）、arrival count 与 tx-count；两个计数都归零时当前 phase 完成、phase 翻转、等在旧 parity 上的线程全部放行，计数自动重置。TMA 完成搬运时自动记 tx-count，<code>tcgen05.commit</code> 的语义是「我发过的 tcgen05 全完成时，在这个 mbarrier 上 arrive 一次」—— <strong>任何线程都能等</strong>，这是它相对 <code>wgmma.wait_group</code>（谁发的谁等）的关键改进。</p>
+<figure class="highlight cpp"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br></pre></td><td class="code"><pre><span class="line"><span class="built_in">mbarrier_wait</span>(tma_mbar, phase);            <span class="comment">// 等 TMA 把 A/B 搬进 smem</span></span><br><span class="line"><span class="keyword">if</span> (elected) &#123;</span><br><span class="line">    <span class="keyword">for</span> (<span class="type">int</span> k = <span class="number">0</span>; k &lt; BLOCK_K / MMA_K; ++k)</span><br><span class="line">        <span class="built_in">tcgen05_mma</span>(...);                 <span class="comment">// 一个线程沿 K 连发</span></span><br><span class="line">    <span class="built_in">tcgen05_commit</span>(mma_mbar);            <span class="comment">// 打包汇报</span></span><br><span class="line">&#125;</span><br><span class="line"><span class="built_in">mbarrier_wait</span>(mma_mbar, phase);           <span class="comment">// 需要读累加器的线程等</span></span><br><span class="line">phase ^= <span class="number">1</span>;</span><br></pre></td></tr></table></figure>
+
+<p>完整流程可归纳为：分配（<code>mbarrier.init</code> + <code>tcgen05.alloc</code>）→ 写 A&#x2F;B 进 smem → <code>fence.proxy.async</code> 让 async proxy 看见 → 单线程发射 <code>mma</code> + <code>commit</code> → <code>mbarrier.try_wait.parity</code>（acquire 保证累加器可见）→ <code>tcgen05.ld</code> 读回 → epilogue 与 TMEM 释放。<code>tcgen05.ld</code> 又把 <code>.sync.aligned</code> 带回来了：搬数据仍需要每个线程各自参与。</p>
+<p><code>2-CTA MMA</code> 用 <code>cluster_dims(2,1,1)</code>：一对 CTA 中只有 leader 发 <code>cta_group::2</code>，上下相邻的两个 C tile 共用同一份 B，容量与搬运带宽直接减半；descriptor 仍给本地 smem 地址，硬件自动到 peer 取。</p>
+<h2 id="三代对比与数据通路"><a href="#三代对比与数据通路" class="headerlink" title="三代对比与数据通路"></a>三代对比与数据通路</h2><p><img src="/Blogs/images/posts/tensor-core/fig-08.png" alt="三代 Tensor Core 完整对比" loading="lazy"></p>
+<table>
+<thead>
+<tr>
+<th>维度</th>
+<th><code>mma.sync</code> (sm80)</th>
+<th><code>wgmma</code> (sm90)</th>
+<th><code>tcgen05.mma</code> (sm100)</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>发射者</td>
+<td>1 warp &#x2F; 32 线程</td>
+<td>1 warpgroup &#x2F; 128 线程</td>
+<td>1 个线程</td>
+</tr>
+<tr>
+<td>A &#x2F; B 来自</td>
+<td>RMEM fragment</td>
+<td>SMEM descriptor</td>
+<td>SMEM &#x2F; TMEM</td>
+</tr>
+<tr>
+<td>C &#x2F; D 在</td>
+<td>RMEM</td>
+<td>RMEM</td>
+<td>TMEM</td>
+</tr>
+<tr>
+<td>完成同步</td>
+<td>隐式 warp sync</td>
+<td><code>commit_group</code> &#x2F; <code>wait_group</code></td>
+<td><code>commit</code> + mbarrier</td>
+</tr>
+<tr>
+<td>最大 tile</td>
+<td><code>m16n8k16</code></td>
+<td><code>m64nNk16</code></td>
+<td><code>m128nN</code> &#x2F; 2-CTA</td>
+</tr>
+<tr>
+<td>脚手架</td>
+<td>fragment 图 + ldmatrix + swizzle</td>
+<td>descriptor + TMA + mbarrier</td>
+<td>TMEM + idesc + 2-CTA</td>
+</tr>
+</tbody></table>
+<p>数据通路的演进一目了然：<code>GMEM → ld/cp.async → SMEM → ldmatrix → RMEM → Tensor Core</code>（sm80）变成 <code>GMEM → TMA → SMEM → Tensor Core</code>（sm90，A&#x2F;B 不经寄存器），再到累加器移入 TMEM、发射与计算彻底解耦（sm100）。</p>
+<h2 id="低精度：FP8-与-block-scaling"><a href="#低精度：FP8-与-block-scaling" class="headerlink" title="低精度：FP8 与 block scaling"></a>低精度：FP8 与 block scaling</h2><h3 id="为什么继续降位数"><a href="#为什么继续降位数" class="headerlink" title="为什么继续降位数"></a>为什么继续降位数</h3><p>每代算力翻倍仍不足以满足需求；目标是减少显存与带宽占用、提高计算强度，于是探索更低的位数。Hopper 是第一代支持 FP8 计算的 GPU，而 FP8 有限的位数会影响 LLM 表现，直到公开的低精度训练方案出现后才被广泛采用 —— 关键是 <strong>scale factor</strong>。</p>
+<table>
+<thead>
+<tr>
+<th>格式</th>
+<th>结构</th>
+<th>最大值</th>
+<th>最小正规数</th>
+<th>最小次正规数</th>
+<th>相对精度</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>E4M3</td>
+<td>1+4+3</td>
+<td>448</td>
+<td><code>2^-6 = 0.015625</code></td>
+<td><code>2^-9 = 0.001953</code></td>
+<td><code>2^-4 ≈ 6%</code></td>
+</tr>
+<tr>
+<td>E5M2</td>
+<td>1+5+2</td>
+<td>更大动态范围</td>
+<td>—</td>
+<td>—</td>
+<td>尾数仅 2 位</td>
+</tr>
+</tbody></table>
+<p>E4M3 没有 inf、NaN 只占一个编码，因此比标准 IEEE 多出一档可用数值；E5M2 用精度换范围。</p>
+<p>per-tensor scale 的做法是 <code>x_q = round(x / s)</code>、<code>s = amax / 448</code>，反量化时乘回。但绝大多数值落在 <code>[-1, 1]</code> 时，只要出现一个 <code>3000</code> 的 outlier，<code>s = 3000/448 = 6.696</code>，<code>0.001</code> 就被压成 <code>0.000149</code> 掉进次正规区；而 <code>4.6%</code> 是 E4M3 的固有下限（3 位尾数、相对步长 <code>2^-4</code>），与 outlier 无关，换多细的 scale 都省不掉。</p>
+<h3 id="block-scaling-的数学约束"><a href="#block-scaling-的数学约束" class="headerlink" title="block scaling 的数学约束"></a>block scaling 的数学约束</h3><p><img src="/Blogs/images/posts/tensor-core/fig-09.png" alt="block scaling 的数学约束" loading="lazy"></p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">D[m,n] = Σ_k sA[m,k] · A[m,k] · sB[k,n] · B[k,n]</span><br></pre></td></tr></table></figure>
+
+<p>scale 随 <code>(m,k)</code> 任意变化时卡在求和号里面、提不出来，剩下的 <code>A·B</code> 不再是一个矩阵乘，Tensor Core 用不上。所以 <strong>scale 必须沿 K 分段常数</strong>（per-row，或沿 K 再切分的 per-block）：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">D[m,n] = Σ_q ( sA[m,q] · sB[n/128,q] ) · ( Σ_&#123;k∈q&#125; A[m,k] · B[k,n] )</span><br></pre></td></tr></table></figure>
+
+<p>括号里是一次普通 GEMM，交给 Tensor Core；外面那一层 scale 乘法留给 CUDA core。实践中 A 的 activation 按 <code>1 token × 128 channel</code> 分块，B 的 weight 按 <code>128 × 128</code> 分块，每个 K 块各配一个 scale。</p>
+<h3 id="FP8-累加的精度损失与-promotion"><a href="#FP8-累加的精度损失与-promotion" class="headerlink" title="FP8 累加的精度损失与 promotion"></a>FP8 累加的精度损失与 promotion</h3><p>FP8 Tensor Core 算出一组尾数乘积后，按组内最大指数对齐、其余全部右移，只把最高 <code>14 bit</code> 送进加法器，超出的 <code>10 bit</code> 直接截断。为避免误差随 K 累积，需要周期性把结果提升到 fp32 主累加器 —— <strong>promotion 循环</strong>：</p>
+<figure class="highlight cpp"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br></pre></td><td class="code"><pre><span class="line"><span class="type">float</span> acc[ACC_N];    <span class="comment">// CUDA core 拥有，真 fp32</span></span><br><span class="line"><span class="type">float</span> part[ACC_N];   <span class="comment">// wgmma 的临时累加器</span></span><br><span class="line"><span class="keyword">for</span> (<span class="type">int</span> q = <span class="number">0</span>; q &lt; K / <span class="number">128</span>; ++q) &#123;</span><br><span class="line">    <span class="built_in">warpgroup_fence</span>();</span><br><span class="line">    <span class="keyword">for</span> (<span class="type">int</span> i = <span class="number">0</span>; i &lt; <span class="number">4</span>; ++i)                 <span class="comment">// 4 × k32 = 128，对齐量化块</span></span><br><span class="line">        <span class="built_in">wgmma_m64nNk32</span>(part, <span class="built_in">desc_a</span>(q,i), <span class="built_in">desc_b</span>(q,i), i &gt; <span class="number">0</span>);</span><br><span class="line">    <span class="built_in">warpgroup_commit</span>(); <span class="built_in">warpgroup_wait</span>&lt;<span class="number">0</span>&gt;();</span><br><span class="line">    <span class="type">float</span> s = s_a_frag[q] * s_b[n_blk][q];</span><br><span class="line">    <span class="keyword">for</span> (<span class="type">int</span> i = <span class="number">0</span>; i &lt; ACC_N; ++i)</span><br><span class="line">        acc[i] += s * part[i];                 <span class="comment">// FFMA，fp32 全精度累加</span></span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>开销可以算得很清楚：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">promotion FLOP / mma FLOP = 2·M·N / (2·M·N·BLOCK_K) = 1 / BLOCK_K</span><br><span class="line">H100 : fp8 TC 1979 TFLOPS / fp32 CUDA 67 TFLOPS = 29.5× → BLOCK_K=128 时约 23% 时间</span><br><span class="line">B200 : fp8 TC 4500 TFLOPS / fp32 CUDA 80 TFLOPS = 56.2× → 约 44% 时间</span><br></pre></td></tr></table></figure>
+
+<p>与 tile 大小无关，只与 BLOCK_K 和两类单元的速率比有关。</p>
+<h3 id="硬件反量化与打包格式"><a href="#硬件反量化与打包格式" class="headerlink" title="硬件反量化与打包格式"></a>硬件反量化与打包格式</h3><p>Blackwell 把这件事收进硬件：K 维每 32（或 16）个元素配一个 scale factor，在硬件层面反量化，不需要 CUDA core 参与。低位数格式进一步扩展：</p>
+<table>
+<thead>
+<tr>
+<th>格式</th>
+<th>结构</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>E2M1 (fp4)</td>
+<td>1+2+1</td>
+<td>只有 <code>&#123;0, 0.5, 1, 1.5, 2, 3, 4, 6&#125;</code> 共 8 个格点</td>
+</tr>
+<tr>
+<td>E3M2 &#x2F; E2M3 (fp6)</td>
+<td>1+3+2 &#x2F; 1+2+3</td>
+<td>最大 28 &#x2F; 7.5</td>
+</tr>
+<tr>
+<td>UE8M0 &#x2F; UE4M3</td>
+<td>纯指数 &#x2F; 无符号</td>
+<td><strong>不是数据格式，是 scale factor 格式</strong></td>
+</tr>
+</tbody></table>
+<p>打包格式按块长与 scale 类型区分：</p>
+<table>
+<thead>
+<tr>
+<th>打包</th>
+<th>元素类型</th>
+<th>scale 类型</th>
+<th>沿 K 块长</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>MXFP8</td>
+<td>E4M3 &#x2F; E5M2</td>
+<td>UE8M0</td>
+<td>32</td>
+</tr>
+<tr>
+<td>MXFP6</td>
+<td>E3M2 &#x2F; E2M3</td>
+<td>UE8M0</td>
+<td>32</td>
+</tr>
+<tr>
+<td>MXFP4</td>
+<td>E2M1</td>
+<td>UE8M0</td>
+<td>32</td>
+</tr>
+<tr>
+<td>NVFP4</td>
+<td>E2M1</td>
+<td>UE4M3</td>
+<td>16</td>
+</tr>
+</tbody></table>
+<p>scale factor 在 TMEM 里的布局是 <code>32 lane × 4 column</code>，每列 4 字节拆成 4 个 sub-column，<code>UE8M0</code> 恰好 1 字节，一个 SF tile 能放沿 K 连续 4 条 mma 的 scale；<code>idesc</code> 里 2 bit 的 <code>SFA_ID / SFB_ID</code> 选本条 mma 用哪个 sub-column。</p>
+<h3 id="存储量化与计算量化"><a href="#存储量化与计算量化" class="headerlink" title="存储量化与计算量化"></a>存储量化与计算量化</h3><table>
+<thead>
+<tr>
+<th>类型</th>
+<th>路径</th>
+<th>代表</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>存储量化</td>
+<td>HBM int4 → SMEM int4 → kernel 内 dequant 成 bf16 → Tensor Core bf16×bf16</td>
+<td>W4A16、GPTQ &#x2F; AWQ + Marlin</td>
+</tr>
+<tr>
+<td>计算量化</td>
+<td>HBM fp8 → SMEM fp8 → Tensor Core 直接算</td>
+<td>fp8 &#x2F; fp4 GEMM</td>
+</tr>
+</tbody></table>
+<p>量化还可以在三个维度上展开：量化什么（weight、activation、KV cache、gradient、optimizer state）、什么粒度（per-tensor &#x2F; per-channel &#x2F; per-block &#x2F; per-group，scale 用什么格式存）、什么时机（PTQ、QAT，或训练本身就跑在低精度上）。算法侧处理 outlier 有两条路线：细粒度 scale 直接承受，或量化前抹平（把 activation 的量化难度按比例迁移给 weight、用旋转矩阵把 outlier 摊匀到所有 channel）。</p>
+<h2 id="总结"><a href="#总结" class="headerlink" title="总结"></a>总结</h2><p><img src="/Blogs/images/posts/tensor-core/fig-10.png" alt="三代演进的问题与答案" loading="lazy"></p>
+<table>
+<thead>
+<tr>
+<th>上一代留下的问题</th>
+<th>这一代的答案</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>数据全在寄存器，每个线程自己算地址取数</td>
+<td>fragment 图 · ldmatrix · swizzle</td>
+</tr>
+<tr>
+<td>寄存器带宽不够，TC 计算时 CUDA core 空闲</td>
+<td>smem descriptor · 异步 wgmma · TMA</td>
+</tr>
+<tr>
+<td>累加器占用大量寄存器，发射指令根本不需要线程</td>
+<td>TMEM · 单线程发射 · mbarrier · 2-CTA</td>
+</tr>
+<tr>
+<td>带宽已接近极限</td>
+<td>block scaling · promotion · 硬件反量化</td>
+</tr>
+</tbody></table>
+<p>三代 Tensor Core 面对的是同一个问题：<strong>算力翻倍后如何把数据送到它面前</strong>。下一场是 tiling、pipeline 与 warp specialization，用来补上那约 50 倍的数据供给差距。</p>
+<h2 id="延伸阅读"><a href="#延伸阅读" class="headerlink" title="延伸阅读"></a>延伸阅读</h2><ul>
+<li><a target="_blank" rel="noopener" href="https://docs.nvidia.com/cuda/cuda-c-programming-guide/">NVIDIA CUDA C++ Programming Guide</a></li>
+<li><a target="_blank" rel="noopener" href="https://docs.nvidia.com/cuda/parallel-thread-execution/">PTX ISA — Warp Level Matrix Instructions</a></li>
+<li><a target="_blank" rel="noopener" href="https://github.com/NVIDIA/cutlass">CUTLASS</a></li>
+<li><a target="_blank" rel="noopener" href="https://docs.nvidia.com/deeplearning/performance/">NVIDIA Deep Learning Performance Documentation</a></li>
+</ul>
+</div></section><div id="reward-container"><span class="hty-icon-button button-glow" id="reward-button" title="打赏" onclick="var qr = document.getElementById(&quot;qr&quot;); qr.style.display = (qr.style.display === &quot;none&quot;) ? &quot;block&quot; : &quot;none&quot;;"><span class="icon iconify" data-icon="ri:hand-coin-line"></span></span><div id="reward-comment">I'm so cute. Please give me money.</div></div><ul class="post-copyright"><li class="post-copyright-author"><strong>本文作者：</strong>老于真的不老</li><li class="post-copyright-link"><strong>本文链接：</strong><a href="https://carlyuhq.github.io/2026/11/30/Tensor-Core-%E4%BB%8E-mma-sync-%E5%88%B0-tcgen05/" title="Tensor Core 三代演进：从 mma.sync、wgmma 到 tcgen05 与 FP8 block scaling">https://carlyuhq.github.io/2026/11/30/Tensor-Core-%E4%BB%8E-mma-sync-%E5%88%B0-tcgen05/</a></li><li class="post-copyright-license"><strong>版权声明：</strong>本博客所有文章除特别声明外，均默认采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh" target="_blank" rel="noopener" title="CC BY-NC-SA 4.0 "><span class="icon iconify" data-icon="ri:creative-commons-line"></span><span class="icon iconify" data-icon="ri:creative-commons-by-line"></span><span class="icon iconify" data-icon="ri:creative-commons-nc-line"></span><span class="icon iconify" data-icon="ri:creative-commons-sa-line"></span></a> 许可协议。</li></ul></article><div class="post-nav"><div class="post-nav-item"></div><div class="post-nav-item"><a class="post-nav-next" href="/Blogs/2026/11/27/%E4%BB%8E-Naive-GEMM-%E5%88%B0-Register-Tiling/" rel="next" title="从 Naive GEMM 到 Register Tiling：FP32 矩阵乘法的逐级优化"><span class="post-nav-text">从 Naive GEMM 到 Register Tiling：FP32 矩阵乘法的逐级优化</span><span class="icon iconify" data-icon="ri:arrow-right-s-line"></span></a></div></div></div><div class="hty-card" id="comment"></div></main><footer class="sidebar-translate" id="footer"><div class="copyright"><span>&copy; 2019 – 2026 </span><span class="with-love" id="animate"><span class="icon iconify" data-icon="ri:cloud-line"></span></span><span class="author"> 老于真的不老</span></div><div class="powered"><span>由 <a href="https://hexo.io" target="_blank" rel="noopener">Hexo</a> 驱动 v7.3.0</span><span class="footer-separator">|</span><span>主题 - <a rel="noopener" href="https://github.com/YunYouJun/hexo-theme-yun" target="_blank"><span>Yun</span></a> v1.10.11</span></div></footer></div><a class="hty-icon-button" id="back-to-top" aria-label="back-to-top" href="#"><span class="icon iconify" data-icon="ri:arrow-up-s-line"></span><svg class="progress-circle-container" viewBox="0 0 100 100"><circle class="progress-circle" id="progressCircle" cx="50" cy="50" r="48" fill="none" stroke="#0078E7" stroke-width="2" stroke-linecap="round"></circle></svg></a></body></html>
