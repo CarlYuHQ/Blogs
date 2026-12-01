@@ -1,0 +1,377 @@
+<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="theme-color" content="#0078E7"><meta name="author" content="老于真的不老"><meta name="copyright" content="老于真的不老"><meta name="generator" content="Hexo 7.3.0"><meta name="theme" content="hexo-theme-yun"><title>流水线编排：从 cp.async、TMA 到 Persistent GEMM 的延迟隐藏 | 老于真的不老の随笔</title><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@900&amp;display=swap" media="print" onload="this.media='all'"><link rel="stylesheet" href="https://fastly.jsdelivr.net/npm/star-markdown-css@0.4.1/dist/yun/yun-markdown.min.css"><link rel="stylesheet" href="https://fastly.jsdelivr.net/npm/prism-theme-vars/base.css"><script src="https://fastly.jsdelivr.net/npm/scrollreveal/dist/scrollreveal.min.js" defer></script><script>function initScrollReveal() {
+  [".post-card",".markdown-body img"].forEach((target)=> {
+    ScrollReveal().reveal(target);
+  })
+}
+document.addEventListener("DOMContentLoaded", initScrollReveal);
+document.addEventListener("pjax:success", initScrollReveal);
+</script><link rel="icon" type="image/svg+xml" href="/Blogs/yun.svg"><link rel="mask-icon" href="/Blogs/yun.svg" color="#0078E7"><link rel="preload" href="/Blogs/css/hexo-theme-yun.css" as="style"><link rel="prefetch" href="/Blogs/js/sidebar.js" as="script"><link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin><link rel="preconnect" href="https://fastly.jsdelivr.net/npm/" crossorigin><script id="yun-config">
+    window.Yun = {}
+    window.CONFIG = {"hostname":"carlyuhq.github.io","root":"/Blogs/","title":"云游君的小站","version":"1.10.11","mode":"auto","copycode":true,"page":{"isPost":true},"i18n":{"placeholder":"搜索...","empty":"找不到您查询的内容: ${query}","hits":"找到 ${hits} 条结果","hits_time":"找到 ${hits} 条结果（用时 ${time} 毫秒）"},"anonymous_image":"https://cdn.yunyoujun.cn/img/avatar/none.jpg","say":{"api":"https://el-bot-api.vercel.app/api/words/young"},"fireworks":{"colors":null},"vendors":{"host":"https://fastly.jsdelivr.net/npm/","darken":"https://fastly.jsdelivr.net/npm/darken@1.5.0"}};
+  </script><link rel="stylesheet" href="/Blogs/css/hexo-theme-yun.css"><script src="/Blogs/js/hexo-theme-yun.js" type="module"></script><link rel="alternate" href="/Blogs/atom.xml" title="老于真的不老の随笔" type="application/atom+xml"><meta name="description" content="一个高吞吐的 Tensor Core 前面，站着一条延迟很长的 HBM。Little’s Law 给出的判据很直接：L &#x3D; λW —— 延迟越长，就需要越多工作同时在飞。而寄存器与 SMEM 都是有限的，occupancy 常常受资源限制，所以答案只剩两个词：复用（reuse）与重叠（overlap）。本文沿一个 GEMM 的物理搬运路径，从最朴素的 copy → wait → compute 循">
+<meta property="og:type" content="article">
+<meta property="og:title" content="流水线编排：从 cp.async、TMA 到 Persistent GEMM 的延迟隐藏">
+<meta property="og:url" content="https://carlyuhq.github.io/2026/12/01/%E6%B5%81%E6%B0%B4%E7%BA%BF%E7%BC%96%E6%8E%92-%E4%BB%8E-cp-async-%E5%88%B0-Persistent-GEMM/index.html">
+<meta property="og:site_name" content="老于真的不老の随笔">
+<meta property="og:description" content="一个高吞吐的 Tensor Core 前面，站着一条延迟很长的 HBM。Little’s Law 给出的判据很直接：L &#x3D; λW —— 延迟越长，就需要越多工作同时在飞。而寄存器与 SMEM 都是有限的，occupancy 常常受资源限制，所以答案只剩两个词：复用（reuse）与重叠（overlap）。本文沿一个 GEMM 的物理搬运路径，从最朴素的 copy → wait → compute 循">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/pipeline-ordering/fig-01.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/pipeline-ordering/fig-02.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/pipeline-ordering/fig-03.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/pipeline-ordering/fig-04.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/pipeline-ordering/fig-05.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/pipeline-ordering/fig-06.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/pipeline-ordering/fig-07.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/pipeline-ordering/fig-08.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/pipeline-ordering/fig-09.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/pipeline-ordering/fig-10.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/pipeline-ordering/fig-11.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/pipeline-ordering/fig-12.png">
+<meta property="article:published_time" content="2026-12-01T03:10:00.000Z">
+<meta property="article:modified_time" content="2026-12-01T03:02:17.163Z">
+<meta property="article:author" content="老于真的不老">
+<meta property="article:tag" content="GPU">
+<meta property="article:tag" content="CUDA">
+<meta property="article:tag" content="TMEM">
+<meta property="article:tag" content="Pipeline">
+<meta property="article:tag" content="cp.async">
+<meta property="article:tag" content="TMA">
+<meta property="article:tag" content="mbarrier">
+<meta property="article:tag" content="Warp Specialization">
+<meta property="article:tag" content="Persistent GEMM">
+<meta property="article:tag" content="Cluster Launch Control">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://carlyuhq.github.io/Blogs/images/posts/pipeline-ordering/fig-01.png"><script>(function() {
+  if (CONFIG.mode !== 'auto') return
+  const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+  const setting = localStorage.getItem('darken-mode') || 'auto'
+  if (setting === 'dark' || (prefersDark && setting !== 'light'))
+    document.documentElement.classList.toggle('dark', true)
+})()</script></head><body><script src="https://code.iconify.design/2/2.1.1/iconify.min.js"></script><script>// Define global variable
+IconifyProviders = {
+  // Empty prefix: overwrite default API provider configuration
+  '': {
+    // Use custom API first, use Iconify public API as backup
+    resources: [
+        'https://api.iconify.design',
+    ],
+    // Wait for 1 second before switching API hosts
+    rotate: 1000,
+  },
+};</script><script defer src="https://fastly.jsdelivr.net/npm/animejs@latest"></script><script defer src="/Blogs/js/ui/fireworks.js" type="module"></script><canvas class="fireworks"></canvas><div class="container"><a class="sidebar-toggle hty-icon-button" id="menu-btn"><div class="hamburger hamburger--spin" type="button"><span class="hamburger-box"><span class="hamburger-inner"></span></span></div></a><div class="sidebar-toggle sidebar-overlay"></div><aside class="sidebar"><script src="/Blogs/js/sidebar.js" type="module"></script><ul class="sidebar-nav"><li class="sidebar-nav-item sidebar-nav-toc hty-icon-button sidebar-nav-active" data-target="post-toc-wrap" title="文章目录"><span class="icon iconify" data-icon="ri:list-ordered"></span></li><li class="sidebar-nav-item sidebar-nav-overview hty-icon-button" data-target="site-overview-wrap" title="站点概览"><span class="icon iconify" data-icon="ri:passport-line"></span></li></ul><div class="sidebar-panel" id="site-overview-wrap"><div class="site-info fix-top"><a class="site-author-avatar" href="/Blogs/about/" title="老于真的不老"><img width="96" loading="lazy" src="/Blogs/yun.png" alt="老于真的不老"></a><div class="site-author-name"><a href="/Blogs/about/">老于真的不老</a></div><span class="site-name">老于真的不老の随笔</span><sub class="site-subtitle">紫荆花开，岁月如歌</sub><div class="site-description">致我们终将逝去的青春</div></div><nav class="site-state"><a class="site-state-item hty-icon-button icon-home" href="/Blogs/" title="首页"><span class="site-state-item-icon"><span class="icon iconify" data-icon="ri:home-4-line"></span></span></a><div class="site-state-item"><a href="/Blogs/archives/" title="归档"><span class="site-state-item-icon"><span class="icon iconify" data-icon="ri:archive-line"></span></span><span class="site-state-item-count">5</span></a></div><div class="site-state-item"><a href="/Blogs/categories/" title="分类"><span class="site-state-item-icon"><span class="icon iconify" data-icon="ri:folder-2-line"></span></span><span class="site-state-item-count">1</span></a></div><div class="site-state-item"><a href="/Blogs/tags/" title="标签"><span class="site-state-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="site-state-item-count">31</span></a></div><a class="site-state-item hty-icon-button" target="_blank" rel="noopener" href="https://yun.yunyoujun.cn" title="文档"><span class="site-state-item-icon"><span class="icon iconify" data-icon="ri:settings-line"></span></span></a></nav><hr style="margin-bottom:0.5rem"><hr style="margin:0.5rem 1rem"><div class="links"><a class="links-item hty-icon-button" href="/Blogs/links/" title="我的小伙伴们" style="color:dodgerblue"><span class="icon iconify" data-icon="ri:genderless-line"></span></a></div><br><a class="links-item hty-icon-button" id="toggle-mode-btn" href="javascript:;" title="Mode" style="color: #f1cb64"><span class="icon iconify" data-icon="ri:contrast-2-line"></span></a></div><div class="sidebar-panel sidebar-panel-active" id="post-toc-wrap"><div class="post-toc"><div class="post-toc-content"><ol class="toc"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E8%B5%B7%E7%82%B9%EF%BC%9A%E5%BB%B6%E8%BF%9F%E3%80%81%E5%9C%A8%E9%A3%9E%E5%B7%A5%E4%BD%9C%E4%B8%8E%E5%A4%8D%E7%94%A8"><span class="toc-number">1.</span> <span class="toc-text">起点：延迟、在飞工作与复用</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%9F%BA%E7%BA%BF%EF%BC%9Acopy-%E2%86%92-wait-%E2%86%92-compute"><span class="toc-number">2.</span> <span class="toc-text">基线：copy → wait → compute</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%95%B4%E5%9D%97%E5%A5%91%E7%BA%A6%E4%B8%8E-Cooperative-Groups"><span class="toc-number">3.</span> <span class="toc-text">整块契约与 Cooperative Groups</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%BC%82%E6%AD%A5%E6%8B%B7%E8%B4%9D%EF%BC%9A%E5%91%BD%E5%90%8D%E7%A9%BA%E9%97%B4%E3%80%81group-%E4%B8%8E%E5%AE%8C%E6%88%90%E5%AF%B9%E8%B1%A1"><span class="toc-number">4.</span> <span class="toc-text">异步拷贝：命名空间、group 与完成对象</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#SM80%EF%BC%9Acp-async-%E6%8A%8A%E6%95%B0%E6%8D%AE%E7%9B%B4%E6%8E%A5%E9%80%81%E8%BF%9B-SMEM"><span class="toc-number">5.</span> <span class="toc-text">SM80：cp.async 把数据直接送进 SMEM</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#cuda-pipeline%EF%BC%9AN-%E7%BA%A7%E9%98%9F%E5%88%97%E4%B8%8E%E6%89%80%E6%9C%89%E6%9D%83"><span class="toc-number">6.</span> <span class="toc-text">cuda::pipeline：N 级队列与所有权</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%8F%97%E6%8E%A7%E5%AE%9E%E9%AA%8C%EF%BC%9A%E4%B8%80%E6%9D%A1%E9%93%BE%E8%BF%98%E6%98%AF%E4%B8%A4%E6%9D%A1%E7%8B%AC%E7%AB%8B%E9%93%BE"><span class="toc-number">7.</span> <span class="toc-text">受控实验：一条链还是两条独立链</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%B5%81%E6%B0%B4%E7%BA%BF%E7%BC%96%E6%8E%92%E7%9A%84%E5%9B%9B%E4%B8%AA%E9%97%AE%E9%A2%98"><span class="toc-number">8.</span> <span class="toc-text">流水线编排的四个问题</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#SM90%EF%BC%9ATMA%E3%80%81mbarrier-%E4%B8%8E%E4%B8%A4%E7%A7%8D-proxy"><span class="toc-number">9.</span> <span class="toc-text">SM90：TMA、mbarrier 与两种 proxy</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#Warp-Specialization%EF%BC%9A%E6%8A%8A-CTA-%E5%88%86%E6%88%90%E7%94%9F%E4%BA%A7%E8%80%85%E4%B8%8E%E6%B6%88%E8%B4%B9%E8%80%85"><span class="toc-number">10.</span> <span class="toc-text">Warp Specialization：把 CTA 分成生产者与消费者</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#SM100%EF%BC%9ATMEM-%E4%B8%8E-tcgen05"><span class="toc-number">11.</span> <span class="toc-text">SM100：TMEM 与 tcgen05</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%8D%E8%A7%84%E5%88%99%E8%B4%9F%E8%BD%BD%EF%BC%9AMoE-%E4%B8%8E-Persistent-Kernel"><span class="toc-number">12.</span> <span class="toc-text">不规则负载：MoE 与 Persistent Kernel</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#Grouped-GEMM%EF%BC%9A%E6%8A%8A%E5%A4%9A%E4%B8%AA-GEMM-%E6%8B%BC%E6%88%90%E4%B8%80%E4%B8%AA%E9%80%BB%E8%BE%91-tile-%E7%A9%BA%E9%97%B4"><span class="toc-number">13.</span> <span class="toc-text">Grouped GEMM：把多个 GEMM 拼成一个逻辑 tile 空间</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%85%B6%E5%AE%83%E6%9E%B6%E6%9E%84%E6%80%8E%E4%B9%88%E7%BC%96%E6%8E%92%E5%90%8C%E4%B8%80%E4%BB%B6%E4%BA%8B"><span class="toc-number">14.</span> <span class="toc-text">其它架构怎么编排同一件事</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%BB%B6%E4%BC%B8%E9%98%85%E8%AF%BB"><span class="toc-number">15.</span> <span class="toc-text">延伸阅读</span></a></li></ol></div></div></div></aside><main class="sidebar-translate" id="content"><div id="post"><article class="hty-card post-block" itemscope itemtype="https://schema.org/Article" style="--smc-primary:#0078E7;"><link itemprop="mainEntityOfPage" href="https://carlyuhq.github.io/Blogs/2026/12/01/%E6%B5%81%E6%B0%B4%E7%BA%BF%E7%BC%96%E6%8E%92-%E4%BB%8E-cp-async-%E5%88%B0-Persistent-GEMM/"><span hidden itemprop="author" itemscope itemtype="https://schema.org/Person"><meta itemprop="name" content="老于真的不老"><meta itemprop="description"></span><span hidden itemprop="publisher" itemscope itemtype="https://schema.org/Organization"><meta itemprop="name" content="老于真的不老の随笔"></span><header class="post-header"><h1 class="post-title" itemprop="name headline">流水线编排：从 cp.async、TMA 到 Persistent GEMM 的延迟隐藏</h1><div class="post-meta"><div class="post-time"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:calendar-line"></span></span> <time title="创建时间：2026-12-01 11:10:00" itemprop="dateCreated datePublished" datetime="2026-12-01T11:10:00+08:00">2026-12-01</time></div><div class="post-classify"><span class="post-category"> <span class="post-meta-item-icon" style="margin-right:3px;"><span class="icon iconify" data-icon="ri:folder-line"></span></span><span itemprop="about" itemscope itemtype="https://schema.org/Thing"><a class="category-item" href="/Blogs/categories/%E6%8A%80%E6%9C%AF%E7%AC%94%E8%AE%B0/" style="--text-color:var(--hty-text-color)" itemprop="url" rel="index"><span itemprop="text">技术笔记</span></a></span></span><span class="post-tag"><span class="post-meta-divider">-</span><a class="tag-item" href="/Blogs/tags/GPU/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">GPU</span></a><a class="tag-item" href="/Blogs/tags/CUDA/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">CUDA</span></a><a class="tag-item" href="/Blogs/tags/TMEM/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">TMEM</span></a><a class="tag-item" href="/Blogs/tags/Pipeline/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">Pipeline</span></a><a class="tag-item" href="/Blogs/tags/cp-async/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">cp.async</span></a><a class="tag-item" href="/Blogs/tags/TMA/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">TMA</span></a><a class="tag-item" href="/Blogs/tags/mbarrier/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">mbarrier</span></a><a class="tag-item" href="/Blogs/tags/Warp-Specialization/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">Warp Specialization</span></a><a class="tag-item" href="/Blogs/tags/Persistent-GEMM/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">Persistent GEMM</span></a><a class="tag-item" href="/Blogs/tags/Cluster-Launch-Control/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">Cluster Launch Control</span></a></span></div></div></header><section class="post-body" itemprop="articleBody"><div class="post-content markdown-body"><p>一个高吞吐的 Tensor Core 前面，站着一条延迟很长的 HBM。Little’s Law 给出的判据很直接：<code>L = λW</code> —— 延迟越长，就需要越多工作同时在飞。而寄存器与 SMEM 都是有限的，occupancy 常常受资源限制，所以答案只剩两个词：<strong>复用（reuse）与重叠（overlap）</strong>。本文沿一个 GEMM 的物理搬运路径，从最朴素的 copy → wait → compute 循环出发，走到 SM80 的 <code>cp.async</code>、SM90 的 TMA + mbarrier + warp specialization、SM100 的 TMEM，再到不规则负载下的 persistent kernel 与 grouped GEMM，最后对照几种非 GPU 架构如何安排同一件事。</p>
+<span id="more"></span>
+
+<h2 id="起点：延迟、在飞工作与复用"><a href="#起点：延迟、在飞工作与复用" class="headerlink" title="起点：延迟、在飞工作与复用"></a>起点：延迟、在飞工作与复用</h2><p><img src="/Blogs/images/posts/pipeline-ordering/fig-01.png" alt="Little&#39;s Law 与 GEMM 的物理搬运路径" loading="lazy"></p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line">L = λW     long latency ⇒ enough work in flight</span><br><span class="line">Tensor Core : high throughput</span><br><span class="line">HBM         : long latency</span><br><span class="line">Registers / SMEM : finite</span><br><span class="line">occupancy   : often resource-limited</span><br></pre></td></tr></table></figure>
+
+<p>计算单元吞吐再高，数据到不了也是空转。一个 GEMM 的物理路径要经过 GMEM、SMEM、寄存器、Tensor Core 多级；每多一次中转，就多一次指令与等待。优化的方向不是让某一次拷贝更快，而是<strong>让拷贝与计算在时间上重叠、让同一块数据被复用多次</strong>。</p>
+<h2 id="基线：copy-→-wait-→-compute"><a href="#基线：copy-→-wait-→-compute" class="headerlink" title="基线：copy → wait → compute"></a>基线：copy → wait → compute</h2><p><img src="/Blogs/images/posts/pipeline-ordering/fig-02.png" alt="基线拷贝—计算循环" loading="lazy"></p>
+<figure class="highlight cpp"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">for</span> (<span class="type">size_t</span> batch = <span class="number">0</span>; batch &lt; batch_sz; ++batch) &#123;</span><br><span class="line">    <span class="type">size_t</span> block_batch_idx =</span><br><span class="line">        block.<span class="built_in">group_index</span>().x * block.<span class="built_in">size</span>() + grid.<span class="built_in">size</span>() * batch;</span><br><span class="line">    <span class="type">size_t</span> global_idx = block_batch_idx + threadIdx.x;</span><br><span class="line">    shared[local_idx] = global_in[global_idx];   <span class="comment">// COPY</span></span><br><span class="line">    block.<span class="built_in">sync</span>();                                <span class="comment">// 等待所有拷贝完成</span></span><br><span class="line">    <span class="built_in">compute</span>(global_out + block_batch_idx, shared);</span><br><span class="line">    block.<span class="built_in">sync</span>();                                <span class="comment">// 等待使用 SMEM 的计算结束</span></span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>这条基线有三个结构性浪费：</p>
+<ul>
+<li><code>GMEM → register → SMEM</code>：数据先过一遍寄存器，多出指令与寄存器中转；</li>
+<li><code>copy → wait → compute</code>：拷贝与计算几乎没有重叠；</li>
+<li>末尾还有一个 <strong>second barrier</strong>，用来保护 buffer 被下一轮复用。</li>
+</ul>
+<p>理想形态是 <code>issue copy k+1 → compute k → wait before use</code>，把下一块数据的搬运提前到当前计算期间。但整块 CTA 一起搬一个 tile 时，第一个要回答的问题是：<strong>哪些线程属于这次拷贝协议？</strong></p>
+<h2 id="整块契约与-Cooperative-Groups"><a href="#整块契约与-Cooperative-Groups" class="headerlink" title="整块契约与 Cooperative Groups"></a>整块契约与 Cooperative Groups</h2><p><code>__syncthreads()</code> 隐藏了一个 whole-block contract：所有线程都必须参与。只要有一部分线程被分支挡在外面，结果就是死锁或未定义行为：</p>
+<figure class="highlight cpp"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">if</span> (threadIdx.x &lt; blockDim.x / <span class="number">2</span>)</span><br><span class="line">    <span class="built_in">reduce</span>(smem);   <span class="comment">// reduce() 内含 __syncthreads()</span></span><br></pre></td></tr></table></figure>
+
+<p>Cooperative Groups 把这个契约显式化，给出三个要素：<strong>participant set</strong>（谁协作）、<strong>logical rank space</strong>（每人在组内的编号）、<strong>collective contract</strong>（哪些操作必须全员参与）：</p>
+<figure class="highlight cpp"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">#<span class="keyword">include</span> <span class="string">&lt;cooperative_groups.h&gt;</span></span></span><br><span class="line"><span class="keyword">namespace</span> cg = cooperative_groups;</span><br><span class="line"></span><br><span class="line"><span class="function">__global__ <span class="type">void</span> <span class="title">kernel</span><span class="params">(...)</span> </span>&#123;</span><br><span class="line">    cg::thread_block block = cg::this_thread_block();</span><br><span class="line">    <span class="type">int</span> rank = block.<span class="built_in">thread_rank</span>();</span><br><span class="line">    <span class="type">int</span> size = block.<span class="built_in">num_threads</span>();</span><br><span class="line">    block.<span class="built_in">sync</span>();</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<table>
+<thead>
+<tr>
+<th>group</th>
+<th>participants</th>
+<th>typical collective</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>thread_block_tile&lt;32&gt;</code></td>
+<td>一个 warp 大小的 tile</td>
+<td><code>tile.sync()</code></td>
+</tr>
+<tr>
+<td><code>thread_block</code></td>
+<td>一个 CTA</td>
+<td><code>block.sync()</code></td>
+</tr>
+<tr>
+<td><code>cluster_group</code></td>
+<td>一个 thread-block cluster</td>
+<td><code>cluster.sync()</code></td>
+</tr>
+<tr>
+<td><code>grid_group</code></td>
+<td>整个 launch 的 grid</td>
+<td><code>grid.sync()</code></td>
+</tr>
+</tbody></table>
+<p><code>grid.sync()</code> 需要 <code>cudaLaunchCooperativeKernel</code> 与满足驻留条件的 grid。另外，<strong>作用域必须与算法匹配</strong>：想让 32 个线程协作，应该先 <code>cg::tiled_partition&lt;32&gt;(block)</code> 再让整个 tile 参与 collective，而不是在 <code>if (threadIdx.x &lt; 32)</code> 里调用 <code>block.sync()</code>。Cooperative Groups 只是暴露契约，并不会豁免契约。</p>
+<h2 id="异步拷贝：命名空间、group-与完成对象"><a href="#异步拷贝：命名空间、group-与完成对象" class="headerlink" title="异步拷贝：命名空间、group 与完成对象"></a>异步拷贝：命名空间、group 与完成对象</h2><figure class="highlight cpp"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">auto</span> block = cg::this_thread_block();</span><br><span class="line">cg::<span class="built_in">memcpy_async</span>(block, smem_dst, gmem_src, bytes);</span><br><span class="line">do_independent_work();      <span class="comment">// 此期间不能读 smem_dst</span></span><br><span class="line">cg::<span class="built_in">wait</span>(block);</span><br><span class="line"><span class="built_in">consume</span>(smem_dst);</span><br></pre></td></tr></table></figure>
+
+<p>三种 <code>memcpy_async</code> 契约的差别，全在「谁发起、跟谁同步」：</p>
+<table>
+<thead>
+<tr>
+<th>写法</th>
+<th>语义</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>cg::memcpy_async(group, …)</code></td>
+<td>group collective，配 <code>cg::wait(group)</code></td>
+</tr>
+<tr>
+<td><code>cuda::memcpy_async(dst, src, …, sync)</code></td>
+<td>发起线程发出一次拷贝，配 pipeline &#x2F; barrier</td>
+</tr>
+<tr>
+<td><code>cuda::memcpy_async(group, dst, src, …, sync)</code></td>
+<td>group overload，集体拷贝，配 pipeline &#x2F; barrier</td>
+</tr>
+</tbody></table>
+<p>命名空间、group 参数、completion object 三者共同定义契约。而 <strong>wait 不等于正确性证明</strong>：一次完成的拷贝仍可能是错误的拷贝，或落在过早复用的 stage 里。完整的检查有三条：</p>
+<ul>
+<li>地址与范围有效（指针合法、不越界、不重叠）；</li>
+<li>在跟踪这次拷贝的 group &#x2F; pipeline &#x2F; barrier 上等待；</li>
+<li>前一个消费者释放之前，不要覆盖这个 stage。</li>
+</ul>
+<h2 id="SM80：cp-async-把数据直接送进-SMEM"><a href="#SM80：cp-async-把数据直接送进-SMEM" class="headerlink" title="SM80：cp.async 把数据直接送进 SMEM"></a>SM80：cp.async 把数据直接送进 SMEM</h2><p><img src="/Blogs/images/posts/pipeline-ordering/fig-03.png" alt="cp.async 与 LDGSTS 的数据通路" loading="lazy"></p>
+<p>Ampere 引入 <code>LDGSTS</code>（<code>cp.async</code>），把异步路径从 <code>LDG → register → STS</code> 改成 <code>GMEM → SMEM</code>：走正常的全局内存路径与 cache，但<strong>没有显式的 GPR payload</strong>。这既少了寄存器中转，也让拷贝可以被后续计算重叠。</p>
+<p>性能条件有两条：</p>
+<ul>
+<li><strong>对齐</strong>：异步路径最小 4 字节对齐，推荐 16 字节对齐，copy size 要与粒度兼容；</li>
+<li><strong>warp entanglement</strong>：batch sequence 由整个 warp 共享，divergent commit 会造成 sequence skew，需要让 commit 与 arrive-on 在收敛路径上，必要时用 over-wait 或额外 barrier 修正。</li>
+</ul>
+<h2 id="cuda-pipeline：N-级队列与所有权"><a href="#cuda-pipeline：N-级队列与所有权" class="headerlink" title="cuda::pipeline：N 级队列与所有权"></a>cuda::pipeline：N 级队列与所有权</h2><p><img src="/Blogs/images/posts/pipeline-ordering/fig-04.png" alt="cuda::pipeline 的 N 阶段队列" loading="lazy"></p>
+<p>把多级缓冲抽象成一个 N-stage queue，所有权循环固定为六步：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line">producer_acquire   empty stage          → 取得空槽</span><br><span class="line">issue copies       future tile          → 发出下一次搬运</span><br><span class="line">producer_commit    publish work         → 发布</span><br><span class="line">consumer_wait      oldest stage ready   → 等最老的槽就绪</span><br><span class="line">compute            consume tile         → 计算</span><br><span class="line">consumer_release   stage reusable       → 释放</span><br></pre></td></tr></table></figure>
+
+<p>一句话记住：<strong>producer owns EMPTY，consumer owns FULL</strong>。双缓冲就是这个循环的最小实例：</p>
+<figure class="highlight cpp"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br></pre></td><td class="code"><pre><span class="line"><span class="built_in">drain_the_final_stage</span>();</span><br><span class="line"><span class="built_in">prime</span>(stage[<span class="number">0</span>]);                       <span class="comment">// tile 0</span></span><br><span class="line"><span class="keyword">for</span> (<span class="type">int</span> k = <span class="number">0</span>; k &lt; K_tiles - <span class="number">1</span>; ++k) &#123;</span><br><span class="line">    <span class="built_in">acquire_empty</span>(<span class="built_in">stage_for</span>(k + <span class="number">1</span>));</span><br><span class="line">    <span class="built_in">issue_copy</span>(<span class="built_in">stage_for</span>(k + <span class="number">1</span>), <span class="built_in">tile</span>(k + <span class="number">1</span>));</span><br><span class="line">    <span class="built_in">commit</span>();                          <span class="comment">// copy k+1 已在飞</span></span><br><span class="line">    <span class="built_in">wait_until_full</span>(<span class="built_in">stage_for</span>(k));</span><br><span class="line">    <span class="built_in">mma</span>(<span class="built_in">stage_for</span>(k));</span><br><span class="line">    <span class="built_in">release</span>(<span class="built_in">stage_for</span>(k));</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>但双缓冲仍可能暴露延迟：<code>transfer latency &gt; compute window</code>、所有 warp 同时抵达同一个 wait、或 stage 数&#x2F;驻留 warp 太少。调度状态要分清三层：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">active   → resident（驻留）</span><br><span class="line">eligible → 下一条指令已就绪</span><br><span class="line">issued   → 本周期被选中</span><br></pre></td></tr></table></figure>
+
+<p><strong>stalled warp 是正常的，空的发射机会才是损失</strong>。occupancy 定义为 <code>resident active warps / maximum resident warps</code>，受 <code>threads/block</code>、<code>registers/thread</code>、<code>SMEM/block</code> 与最大 blocks&#x2F;warps 共同限制。</p>
+<h2 id="受控实验：一条链还是两条独立链"><a href="#受控实验：一条链还是两条独立链" class="headerlink" title="受控实验：一条链还是两条独立链"></a>受控实验：一条链还是两条独立链</h2><p>在一张 RTX 5090（SM 12.0）上用 <code>170 blocks × 32 threads</code>、相同迭代数，比较一条依赖链与两条独立链：</p>
+<figure class="highlight cpp"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">// one chain：下一轮地址依赖上一轮 load</span></span><br><span class="line"><span class="type">unsigned</span> p = tid &amp; mask;</span><br><span class="line"><span class="meta">#<span class="keyword">pragma</span> unroll 1</span></span><br><span class="line"><span class="keyword">for</span> (<span class="type">int</span> i = <span class="number">0</span>; i &lt; iters; ++i) p = next[p];</span><br><span class="line"></span><br><span class="line"><span class="comment">// two chains：两条互不依赖的 load</span></span><br><span class="line"><span class="type">unsigned</span> p0 = tid &amp; mask;</span><br><span class="line"><span class="type">unsigned</span> p1 = (p0 + ((mask + <span class="number">1</span>) &gt;&gt; <span class="number">1</span>)) &amp; mask;</span><br><span class="line"><span class="meta">#<span class="keyword">pragma</span> unroll 1</span></span><br><span class="line"><span class="keyword">for</span> (<span class="type">int</span> i = <span class="number">0</span>; i &lt; iters; ++i) &#123; p0 = next[p0]; p1 = next[p1]; &#125;</span><br></pre></td></tr></table></figure>
+
+<p>一条链里 <code>LDG.E</code> 写入 R3、下一轮 <code>IMAD.WIDE</code> 读 R3，形成 loop-carried RAW 依赖；Nsight 看到的阻塞 PC 是 <code>IMAD.WIDE</code>，生产者是 <code>LDG.E</code>。统计结果：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">199.85 cycles per issued instruction</span><br><span class="line">193.1 cycles  Long Scoreboard</span><br><span class="line">96.6% of the issue interval</span><br></pre></td></tr></table></figure>
+
+<p>warp 卡在通过 L1TEX 产生的 scoreboard 依赖上。两条链时两个 <code>LDG.E</code> 可以同时 outstanding，但：</p>
+<p><img src="/Blogs/images/posts/pipeline-ordering/fig-05.png" alt="active 不等于 eligible" loading="lazy"></p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">1.00 active warp per scheduler</span><br><span class="line">0.01 eligible warp per scheduler</span><br><span class="line">≈99.5% cycles with no eligible warp</span><br></pre></td></tr></table></figure>
+
+<p>也就是说，<strong>多发射了 load，却没有多出可发射的指令</strong>。真正要看的不是原始耗时，而是工作量变了之后的归一化吞吐：</p>
+<p><img src="/Blogs/images/posts/pipeline-ordering/fig-06.png" alt="两倍 load 只多用 1.34 倍时间" loading="lazy"></p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line">one chain   : 1 load / iteration , 2.10 ms</span><br><span class="line">two chains  : 2 loads/ iteration , 2.81 ms</span><br><span class="line">串行预期      : 2 × 2.10 = 4.20 ms</span><br><span class="line">归一化吞吐    : 4.20 / 2.81 ≈ 1.49×</span><br><span class="line">时间代价      : 2.81 / 2.10 ≈ 1.34×</span><br></pre></td></tr></table></figure>
+
+<p>补齐 eligible 工作的来源有三类：</p>
+<table>
+<thead>
+<tr>
+<th>层次</th>
+<th>手段</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>ILP</td>
+<td>同一 warp 内再加一条指令链（两条指针链）</td>
+</tr>
+<tr>
+<td>MLP</td>
+<td>更多在飞内存请求（prefetch、更多 stages）</td>
+</tr>
+<tr>
+<td>TLP</td>
+<td>另一个就绪的驻留 warp（更多 warps &#x2F; blocks）</td>
+</tr>
+</tbody></table>
+<p>两条独立链提升的是 per-warp ILP，进而增加 MLP；但它仍留下一大段没有 eligible 工作的窗口。</p>
+<h2 id="流水线编排的四个问题"><a href="#流水线编排的四个问题" class="headerlink" title="流水线编排的四个问题"></a>流水线编排的四个问题</h2><p><img src="/Blogs/images/posts/pipeline-ordering/fig-07.png" alt="流水线编排的四个不同问题" loading="lazy"></p>
+<table>
+<thead>
+<tr>
+<th>问题</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Completion</td>
+<td>异步操作完成了吗？</td>
+</tr>
+<tr>
+<td>Visibility</td>
+<td>消费者能否看见已产出的数据？</td>
+</tr>
+<tr>
+<td>Ordering</td>
+<td>不同 agent &#x2F; proxy 的访问是否有序？</td>
+</tr>
+<tr>
+<td>Ownership</td>
+<td>另一个生产者能否复用这块存储？</td>
+</tr>
+</tbody></table>
+<p>这四个问题各自需要不同的机制，不能靠一个 wait 全包。增加 stage 数可以带来更早的 prefetch 与更长的 latency budget，代价是更多 SMEM、可能更低的 occupancy、以及更多控制状态。</p>
+<p>SM80 的账可以这样结：硬件改进了「小的异步 GMEM→SMEM 路径、更少的寄存器中转、copy&#x2F;compute 重叠、CTA 内延迟隐藏」，而设计者仍然要负责「group 参与和寻址、对齐与 SMEM 布局、stage 所有权与深度、SMEM&#x2F;寄存器&#x2F;occupancy 的取舍」。下一步是减少生产者的指令与地址生成工作。</p>
+<h2 id="SM90：TMA、mbarrier-与两种-proxy"><a href="#SM90：TMA、mbarrier-与两种-proxy" class="headerlink" title="SM90：TMA、mbarrier 与两种 proxy"></a>SM90：TMA、mbarrier 与两种 proxy</h2><p>SM80 是「很多线程发很多小拷贝」，SM90 变成「一个 elected issuer 发一次 bulk tensor」。TMA 的三件套是 <strong>tensor map</strong>（源与 tile 布局）、<strong>TMA 指令</strong>（发起一次 bulk transfer）、<strong>硬件</strong>（负责地址生成与搬运）。</p>
+<p><img src="/Blogs/images/posts/pipeline-ordering/fig-08.png" alt="Tensor Map 是搬运契约" loading="lazy"></p>
+<p>tensor map 把四组信息一次性交给硬件：</p>
+<figure class="highlight cpp"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line">CUtensorMap tensor_map&#123;&#125;;</span><br><span class="line"><span class="built_in">cuTensorMapEncodeTiled</span>(&amp;tensor_map, data_type,</span><br><span class="line">    rank, tensor_ptr, global_dim, global_stride, box_dim,</span><br><span class="line">    element_stride, interleave,</span><br><span class="line">    swizzle, l2_promotion,</span><br><span class="line">    oob_fill);</span><br></pre></td></tr></table></figure>
+
+<table>
+<thead>
+<tr>
+<th>维度</th>
+<th>参数</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Source geometry</td>
+<td>base、rank、dimensions、byte strides</td>
+</tr>
+<tr>
+<td>Tile geometry</td>
+<td>box dimensions、element strides</td>
+</tr>
+<tr>
+<td>SMEM placement</td>
+<td>interleave、swizzle</td>
+</tr>
+<tr>
+<td>Boundary &#x2F; cache policy</td>
+<td>OOB fill、L2 fetch granularity</td>
+</tr>
+</tbody></table>
+<p>TMA 必须配一个完成对象 —— <strong>mbarrier</strong>，它同时管三件事：thread arrivals（参与者到达相位）、transaction completion（承诺的字节已到达）、phase flip（stage 变为 FULL）：</p>
+<figure class="highlight cpp"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">using</span> barrier = cuda::barrier&lt;cuda::thread_scope_block&gt;;</span><br><span class="line">__shared__ barrier bar;</span><br><span class="line"><span class="keyword">if</span> (threadIdx.x == <span class="number">0</span>) <span class="built_in">init</span>(&amp;bar, blockDim.x);</span><br><span class="line">__syncthreads();</span><br><span class="line"><span class="keyword">if</span> (<span class="built_in">is_elected</span>())</span><br><span class="line">    cuda::<span class="built_in">memcpy_async</span>(smem, gmem, cuda::<span class="built_in">aligned_size_t</span>&lt;<span class="number">16</span>&gt;(bytes), bar);</span><br><span class="line"><span class="keyword">auto</span> token = bar.<span class="built_in">arrive</span>();</span><br><span class="line">bar.<span class="built_in">wait</span>(std::<span class="built_in">move</span>(token));</span><br><span class="line"><span class="built_in">consume</span>(smem);</span><br></pre></td></tr></table></figure>
+
+<p><strong>一个 barrier 对象可以服务很多个 phase</strong>：barrier 地址被复用，由 token 或 parity 标识 generation。高层用 <code>bar.arrive()</code> 返回的 token 命名这一轮；低层则显式维护 parity，用 <code>mbarrier_try_wait_parity</code> 等待旧相位。</p>
+<p>同一块 SMEM 有两条独立访问路径：generic proxy（普通 <code>ld/st</code>、CUDA core 计算）与 async proxy（TMA、<code>cp.async.bulk</code>、wgmma、tcgen05）。<strong>同地址不代表跨 proxy 有序</strong>，普通 <code>st.shared</code> 写入后要让 TMA 可见，需要 <code>fence.proxy.async(shared)</code> 加 <code>__syncthreads()</code>。一次 TMA 往返要守住三条不同的边：</p>
+<ul>
+<li>data ready —— mbarrier completion；</li>
+<li>cross-proxy visibility —— <code>fence.proxy.async</code>；</li>
+<li>source reusable —— bulk async-group completion。</li>
+</ul>
+<p>swizzle 的选择由<strong>消费者</strong>决定：<code>GMEM order ≠ best SMEM order</code>，目标是减少 bank conflict。模式相关的约束包括对齐（base TMA、swizzle mode、SMEM base）与 16 字节访问单元的粒度。</p>
+<h2 id="Warp-Specialization：把-CTA-分成生产者与消费者"><a href="#Warp-Specialization：把-CTA-分成生产者与消费者" class="headerlink" title="Warp Specialization：把 CTA 分成生产者与消费者"></a>Warp Specialization：把 CTA 分成生产者与消费者</h2><p><img src="/Blogs/images/posts/pipeline-ordering/fig-09.png" alt="Warp Specialization 的 CTA 分工" loading="lazy"></p>
+<ul>
+<li><strong>producer warp group</strong>：发起 TMA，管理 empty &#x2F; full stages；</li>
+<li><strong>consumer warp group</strong>：跑 WGMMA、持有累加器、释放 stage。</li>
+</ul>
+<p><code>TMA = transfer mechanism</code>，<code>multistage buffering = schedule</code>，两者不是一回事。所有权循环与 SM80 相同，只是生产者与完成机制换了：<code>acquire EMPTY → issue TMA → wait FULL → WGMMA → release → reuse stage</code>。</p>
+<h2 id="SM100：TMEM-与-tcgen05"><a href="#SM100：TMEM-与-tcgen05" class="headerlink" title="SM100：TMEM 与 tcgen05"></a>SM100：TMEM 与 tcgen05</h2><p><img src="/Blogs/images/posts/pipeline-ordering/fig-10.png" alt="TMEM 数据通路" loading="lazy"></p>
+<p>SM80&#x2F;SM90 的累加器在寄存器里，SM100 把它移进 TMEM，完整通路变成：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">GMEM (A/B) → TMA → SMEM (operand stages) → tcgen05 → TMEM (accumulator)</span><br><span class="line">           → LDTM → registers (epilogue fragment) → store → GMEM (D)</span><br></pre></td></tr></table></figure>
+
+<p>用 CUTLASS 的记法就是 <code>tAgA / tBgB → tAsA / tBsB → tCtAcc → tTR_rAcc → tTR_gC</code>。<code>tcgen05</code> 要点：一个 elected thread 发射 MMA，A 来自 SMEM 或 TMEM、B 来自 SMEM，累加器在 TMEM，可选 2-CTA 协作。</p>
+<p>三代的分工可以这样收束：</p>
+<table>
+<thead>
+<tr>
+<th>代际</th>
+<th>新能力</th>
+<th>新编排任务</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>SM80</td>
+<td>小的异步 GMEM→SMEM 拷贝</td>
+<td>copy stages</td>
+</tr>
+<tr>
+<td>SM90</td>
+<td>TMA + mbarrier + WGMMA</td>
+<td>bulk transfer + warp roles</td>
+</tr>
+<tr>
+<td>SM100</td>
+<td>TMEM + 2-CTA tcgen05</td>
+<td>accumulator + CTA-pair lifetime</td>
+</tr>
+</tbody></table>
+<h2 id="不规则负载：MoE-与-Persistent-Kernel"><a href="#不规则负载：MoE-与-Persistent-Kernel" class="headerlink" title="不规则负载：MoE 与 Persistent Kernel"></a>不规则负载：MoE 与 Persistent Kernel</h2><p>MoE 里 tokens 被路由到不同 expert，各 expert 收到不同数量的 token，于是出现许多 M 不同、tile 数与时长都不等的 GEMM —— <strong>不规则工作带来尾部长尾（tail imbalance）</strong>。一个 tile 做得再好也不够，调度粒度本身要变。</p>
+<p><img src="/Blogs/images/posts/pipeline-ordering/fig-11.png" alt="Persistent Kernel 让 worker 保持存活" loading="lazy"></p>
+<table>
+<thead>
+<tr>
+<th>模式</th>
+<th>生命周期</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>conventional tiled GEMM</td>
+<td>CTA → one output tile → exit</td>
+</tr>
+<tr>
+<td>persistent GEMM</td>
+<td>CTA → tile 0 → tile 1 → tile 2 → … → exit</td>
+</tr>
+</tbody></table>
+<p>持久化 kernel 用 <strong>bounded worker grid</strong>，由 scheduler 返回下一个 tile；初始化开销被多个 tile 摊薄，内层 <code>TMA ↔ MMA</code> 流水线重复执行。外层循环大致是：</p>
+<figure class="highlight cpp"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line">WorkerState state = <span class="built_in">initialize_once</span>();</span><br><span class="line"><span class="keyword">while</span> (scheduler.<span class="built_in">next_tile</span>(work)) &#123;</span><br><span class="line">    <span class="built_in">bind_problem_and_coordinates</span>(state, work);</span><br><span class="line">    <span class="built_in">compute_one_output_tile</span>(state, work);</span><br><span class="line">    <span class="built_in">finish_epilogue_and_release</span>(state, work);</span><br><span class="line">&#125;</span><br><span class="line"><span class="built_in">drain_and_exit</span>(state);</span><br></pre></td></tr></table></figure>
+
+<p>状态按生命周期分三层：per worker（roles、barriers、scheduler state）、per stage（SMEM slot + phase）、per tile（coordinates、pointers、epilogue）。Persistent Ping-Pong 让两组 warp group 交替 <code>MMA A → epilogue A</code> 与 <code>MMA B → epilogue B</code>，换来 epilogue&#x2F;MMA 重叠与可复用的 producer setup，代价是更多活跃状态、更难终止、以及可能的资源垄断。</p>
+<p>Cluster Launch Control（CLC）把两种取舍合并：固定 work&#x2F;block 有低开销但负载不均，固定 block 数能均衡却失去抢占机会，CLC 三者兼得。关键是<strong>把 CLC 请求当成一个异步 producer</strong>：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">request（async proxy）→ mbarrier completion → decode（next CTA id）</span><br><span class="line">→ proxy release（安全覆盖）</span><br></pre></td></tr></table></figure>
+
+<h2 id="Grouped-GEMM：把多个-GEMM-拼成一个逻辑-tile-空间"><a href="#Grouped-GEMM：把多个-GEMM-拼成一个逻辑-tile-空间" class="headerlink" title="Grouped GEMM：把多个 GEMM 拼成一个逻辑 tile 空间"></a>Grouped GEMM：把多个 GEMM 拼成一个逻辑 tile 空间</h2><figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">num_m[g]     = ceil(M_g / BLOCK_M)</span><br><span class="line">num_n[g]     = ceil(N_g / BLOCK_N)</span><br><span class="line">num_tiles[g] = num_m[g] × num_n[g]</span><br></pre></td></tr></table></figure>
+
+<p>静态持久化调度就是把全局 tile ID 按 worker 数轮转：</p>
+<figure class="highlight python"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line">grid = (NUM_SM,)</span><br><span class="line">tile_idx = tl.program_id(<span class="number">0</span>)</span><br><span class="line"><span class="keyword">for</span> g <span class="keyword">in</span> <span class="built_in">range</span>(group_size):</span><br><span class="line">    <span class="keyword">while</span> tile_idx &lt; end:</span><br><span class="line">        compute(g, tile_idx)</span><br><span class="line">        tile_idx += NUM_SM</span><br></pre></td></tr></table></figure>
+
+<p>一个全局 tile ID 要解码成 <code>(g, tile_m, tile_n)</code>：给定 group ranges <code>g0 [0,6)</code>、<code>g1 [6,8)</code>、<code>g2 [8,14)</code>，<code>tile_idx = 9</code> 落在 <code>g = 2</code>、<code>local = 9 - 8 = 1</code>；若 <code>num_n = 2</code>，则 <code>tile_m = local / num_n = 0</code>、<code>tile_n = local % num_n = 1</code>。</p>
+<p><strong>跨过 group 边界时，流水线存活，数据绑定不存活</strong>：roles 与 stage protocol 保留，但 group ID、A&#x2F;B&#x2F;C&#x2F;D 与 strides、descriptors 与 predicates、epilogue 目的地 <code>D[group]</code> 都要重新绑定。</p>
+<h2 id="其它架构怎么编排同一件事"><a href="#其它架构怎么编排同一件事" class="headerlink" title="其它架构怎么编排同一件事"></a>其它架构怎么编排同一件事</h2><ul>
+<li><strong>TPU 脉动阵列</strong>：参数先从 HBM 移到 MXU 再进入乘法；数据在 MAC 单元之间逐拍向前传递，注入 → multiply + forward → collect。代价是形状刚性（shape rigidity）与 fill-drain 开销。</li>
+<li><strong>Graphcore IPU</strong>：每个 tile 是 core + 本地 in-processor memory；非本地数据靠 Exchange 在 tile 间显式搬运，编译器负责放置代码、数据与通信。执行是 BSP 式的 <code>Compute → Sync → Exchange</code>。</li>
+<li><strong>Groq TSP</strong>：把核心重组成 functional slices（MEM &#x2F; SXM &#x2F; VXM &#x2F; MXM），指令纵向流动、数据横向流动，编译器对齐指令与操作数的到达时刻，用静态流调度换掉动态性。</li>
+</ul>
+<p><img src="/Blogs/images/posts/pipeline-ordering/fig-12.png" alt="四种架构里「不确定性」各在哪里" loading="lazy"></p>
+<table>
+<thead>
+<tr>
+<th>模型</th>
+<th>主编排方式</th>
+<th>主要取舍</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>GPU pipeline</td>
+<td>dynamic readiness + explicit waits</td>
+<td>buffering &#x2F; occupancy</td>
+</tr>
+<tr>
+<td>TPU systolic array</td>
+<td>spatial wave through MAC cells</td>
+<td>shape rigidity &#x2F; fill-drain</td>
+</tr>
+<tr>
+<td>Graphcore IPU</td>
+<td>placement + BSP exchange phases</td>
+<td>mapping &#x2F; global imbalance</td>
+</tr>
+<tr>
+<td>Groq TSP</td>
+<td>functional slices + static stream schedule</td>
+<td>compiler burden &#x2F; less dynamism</td>
+</tr>
+</tbody></table>
+<p>四种架构回答的是同一个问题：<strong>不确定性放在哪里</strong>。GPU 把它留给运行时的动态就绪与显式等待，TPU 交给空间波前，IPU 交给编译器放置与全局同步，TSP 干脆交给静态调度。</p>
+<h2 id="延伸阅读"><a href="#延伸阅读" class="headerlink" title="延伸阅读"></a>延伸阅读</h2><ul>
+<li><a target="_blank" rel="noopener" href="https://docs.nvidia.com/cuda/cuda-programming-guide/">CUDA C++ Programming Guide — Asynchronous Data Copies &#x2F; Pipelines &#x2F; Cooperative Groups &#x2F; Async Barriers</a></li>
+<li><a target="_blank" rel="noopener" href="https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cluster-launch-control.html">CUDA C++ Programming Guide — Cluster Launch Control</a></li>
+<li><a target="_blank" rel="noopener" href="https://docs.nvidia.com/cutlass/latest/media/docs/cpp/efficient_gemm.html">CUTLASS — Efficient GEMM in CUDA</a></li>
+<li><a target="_blank" rel="noopener" href="https://docs.nvidia.com/cutlass/latest/media/docs/pythonDSL/mma_docs/tcgen05_programming.html">CUTLASS — tcgen05 MMA Programming Guide</a></li>
+<li><a target="_blank" rel="noopener" href="https://docs.nvidia.com/cutlass/latest/media/docs/cpp/grouped_scheduler.html">CUTLASS — Grouped Kernel Schedulers</a></li>
+<li><a target="_blank" rel="noopener" href="https://triton-lang.org/">Triton Language Documentation</a></li>
+<li><a target="_blank" rel="noopener" href="https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html">Nsight Compute — Profiling Guide</a></li>
+</ul>
+</div></section><div id="reward-container"><span class="hty-icon-button button-glow" id="reward-button" title="打赏" onclick="var qr = document.getElementById(&quot;qr&quot;); qr.style.display = (qr.style.display === &quot;none&quot;) ? &quot;block&quot; : &quot;none&quot;;"><span class="icon iconify" data-icon="ri:hand-coin-line"></span></span><div id="reward-comment">I'm so cute. Please give me money.</div></div><ul class="post-copyright"><li class="post-copyright-author"><strong>本文作者：</strong>老于真的不老</li><li class="post-copyright-link"><strong>本文链接：</strong><a href="https://carlyuhq.github.io/2026/12/01/%E6%B5%81%E6%B0%B4%E7%BA%BF%E7%BC%96%E6%8E%92-%E4%BB%8E-cp-async-%E5%88%B0-Persistent-GEMM/" title="流水线编排：从 cp.async、TMA 到 Persistent GEMM 的延迟隐藏">https://carlyuhq.github.io/2026/12/01/%E6%B5%81%E6%B0%B4%E7%BA%BF%E7%BC%96%E6%8E%92-%E4%BB%8E-cp-async-%E5%88%B0-Persistent-GEMM/</a></li><li class="post-copyright-license"><strong>版权声明：</strong>本博客所有文章除特别声明外，均默认采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh" target="_blank" rel="noopener" title="CC BY-NC-SA 4.0 "><span class="icon iconify" data-icon="ri:creative-commons-line"></span><span class="icon iconify" data-icon="ri:creative-commons-by-line"></span><span class="icon iconify" data-icon="ri:creative-commons-nc-line"></span><span class="icon iconify" data-icon="ri:creative-commons-sa-line"></span></a> 许可协议。</li></ul></article><div class="post-nav"><div class="post-nav-item"></div><div class="post-nav-item"><a class="post-nav-next" href="/Blogs/2026/11/30/Tensor-Core-%E4%BB%8E-mma-sync-%E5%88%B0-tcgen05/" rel="next" title="Tensor Core 三代演进：从 mma.sync、wgmma 到 tcgen05 与 FP8 block scaling"><span class="post-nav-text">Tensor Core 三代演进：从 mma.sync、wgmma 到 tcgen05 与 FP8 block scaling</span><span class="icon iconify" data-icon="ri:arrow-right-s-line"></span></a></div></div></div><div class="hty-card" id="comment"></div></main><footer class="sidebar-translate" id="footer"><div class="copyright"><span>&copy; 2019 – 2026 </span><span class="with-love" id="animate"><span class="icon iconify" data-icon="ri:cloud-line"></span></span><span class="author"> 老于真的不老</span></div><div class="powered"><span>由 <a href="https://hexo.io" target="_blank" rel="noopener">Hexo</a> 驱动 v7.3.0</span><span class="footer-separator">|</span><span>主题 - <a rel="noopener" href="https://github.com/YunYouJun/hexo-theme-yun" target="_blank"><span>Yun</span></a> v1.10.11</span></div></footer></div><a class="hty-icon-button" id="back-to-top" aria-label="back-to-top" href="#"><span class="icon iconify" data-icon="ri:arrow-up-s-line"></span><svg class="progress-circle-container" viewBox="0 0 100 100"><circle class="progress-circle" id="progressCircle" cx="50" cy="50" r="48" fill="none" stroke="#0078E7" stroke-width="2" stroke-linecap="round"></circle></svg></a></body></html>
