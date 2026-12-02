@@ -23,12 +23,8 @@ document.addEventListener("pjax:success", initScrollReveal);
 <meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/communication-stack/fig-06.png">
 <meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/communication-stack/fig-07.png">
 <meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/communication-stack/fig-08.png">
-<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/communication-stack/fig-09.png">
-<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/communication-stack/fig-10.png">
-<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/communication-stack/fig-11.png">
-<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/communication-stack/fig-12.png">
 <meta property="article:published_time" content="2026-12-02T04:00:00.000Z">
-<meta property="article:modified_time" content="2026-12-02T03:49:53.860Z">
+<meta property="article:modified_time" content="2026-12-02T04:02:26.132Z">
 <meta property="article:author" content="老于真的不老">
 <meta property="article:tag" content="GPU">
 <meta property="article:tag" content="内存层次">
@@ -62,8 +58,7 @@ IconifyProviders = {
 <p>于是「一次 send」变成两个问题：一块 tensor chunk 从 GPU A 到 GPU B 到底经过了什么路径？GPU B 凭什么判断这块数据已经可以被 consumer kernel 正确使用？</p>
 <span id="more"></span>
 
-<h2 id="从「到达」到「可消费」"><a href="#从「到达」到「可消费」" class="headerlink" title="从「到达」到「可消费」"></a>从「到达」到「可消费」</h2><p><img src="/Blogs/images/posts/communication-stack/fig-01.png" alt="可消费性需要区分的五类证据" loading="lazy"></p>
-<p><strong>数据到达某个端点，并不等于它已经可以被消费。</strong> 至少要区分五类条件：</p>
+<h2 id="从「到达」到「可消费」"><a href="#从「到达」到「可消费」" class="headerlink" title="从「到达」到「可消费」"></a>从「到达」到「可消费」</h2><p><strong>数据到达某个端点，并不等于它已经可以被消费。</strong> 至少要区分五类条件：</p>
 <ul>
 <li><strong>Delivery</strong>：必要的 packet 或 fragment 是否到达协议定义的接收端点？</li>
 <li><strong>Placement</strong>：bytes 是否写入正确的目标 buffer、offset 与 generation？</li>
@@ -73,8 +68,7 @@ IconifyProviders = {
 </ul>
 <p>尤其要记住：<strong>sender-side completion 不等于 remote consumability</strong>。本地 CQE、DMA 完成或 packet 到达，都不意味着 B 的 consumer kernel 已经可以观察并使用目标数据。以一次 RDMA Write 为例，完整链路是「A 写完 source buffer → 提交 WQE → 发送方 CQE → transport ACK → B 的 RNIC 把 bytes 写入目标 buffer → runtime 发布 ready signal &#x2F; counter → B 的 consumer 执行 acquire&#x2F;wait → B 安全读取并计算」，任何一层都只是其中一段。</p>
 <p>支撑这些条件的系统状态包括 sequence、offset、buffer ownership、credit、ACK、reorder、completion、memory ordering、timeout 与 recovery。通信栈向上层隐藏了大量工作，但<strong>隐藏不等于消除</strong>：这些状态仍然占用 GPU、CPU、NIC、交换机、HBM、片上 SRAM、队列与执行时间。真正的设计问题是：这些状态和控制责任放在哪里。</p>
-<h2 id="概览：六个问题"><a href="#概览：六个问题" class="headerlink" title="概览：六个问题"></a>概览：六个问题</h2><p><img src="/Blogs/images/posts/communication-stack/fig-02.png" alt="六个问题的整体脉络" loading="lazy"></p>
-<p>整条线索可以拆成六问，彼此层层递进：</p>
+<h2 id="概览：六个问题"><a href="#概览：六个问题" class="headerlink" title="概览：六个问题"></a>概览：六个问题</h2><p>整条线索可以拆成六问，彼此层层递进：</p>
 <ul>
 <li>什么才叫可消费 —— 五类证据分别证明什么？</li>
 <li>数据跨过哪些边界 —— HBM、GPU fabric、PCIe、NIC、RDMA 与交换机之间发生了什么？</li>
@@ -84,10 +78,8 @@ IconifyProviders = {
 <li>如果重新划分边界会怎样 —— 改变 compute、memory 与 interconnect 的落点后，责任如何重新划分？</li>
 </ul>
 <p>通信栈的核心工作，是把 producer-consumer 依赖转成<strong>可验证、可推进、可恢复的 readiness contract</strong>：数据位于正确位置、满足必要的顺序与可见性条件、且 consumer 能安全使用。不同协议、runtime 与硬件架构的根本差异，在于这份 contract 的状态与控制被放在哪个边界，以及系统为此承担了什么成本。</p>
-<h2 id="一次调用下藏着的工作"><a href="#一次调用下藏着的工作" class="headerlink" title="一次调用下藏着的工作"></a>一次调用下藏着的工作</h2><p><img src="/Blogs/images/posts/communication-stack/fig-03.png" alt="一次调用背后的隐藏工作清单" loading="lazy"></p>
-<p>上层看到的是 <code>send(ptr, bytes)</code> 或一次 collective，下面却压着十余层责任：workload dependency → framework graph &#x2F; parallel strategy → collective、P2P、EP 或 object API → algorithm &#x2F; channel &#x2F; chunk schedule → CPU 或 GPU execution and progress → memory readiness &#x2F; staging &#x2F; registration &#x2F; DMA → transport connection &#x2F; congestion &#x2F; reliability → packetization &#x2F; path selection &#x2F; switch queues → link serialization &#x2F; FEC &#x2F; replay &#x2F; credit → destination placement &#x2F; completion &#x2F; memory ordering → consumer synchronization and recovery。</p>
-<h2 id="通信延迟的分解"><a href="#通信延迟的分解" class="headerlink" title="通信延迟的分解"></a>通信延迟的分解</h2><p><img src="/Blogs/images/posts/communication-stack/fig-04.png" alt="通信延迟 T_visible 的逐项分解" loading="lazy"></p>
-<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">T_visible = T_source_ready + T_launch_progress + T_stage_copy</span><br><span class="line">          + T_queue + T_serialize + T_propagate</span><br><span class="line">          + T_place + T_complete + T_consumer_wait</span><br><span class="line">          + T_recovery − T_hidden_overlap</span><br></pre></td></tr></table></figure>
+<h2 id="一次调用下藏着的工作"><a href="#一次调用下藏着的工作" class="headerlink" title="一次调用下藏着的工作"></a>一次调用下藏着的工作</h2><p>上层看到的是 <code>send(ptr, bytes)</code> 或一次 collective，下面却压着十余层责任：workload dependency → framework graph &#x2F; parallel strategy → collective、P2P、EP 或 object API → algorithm &#x2F; channel &#x2F; chunk schedule → CPU 或 GPU execution and progress → memory readiness &#x2F; staging &#x2F; registration &#x2F; DMA → transport connection &#x2F; congestion &#x2F; reliability → packetization &#x2F; path selection &#x2F; switch queues → link serialization &#x2F; FEC &#x2F; replay &#x2F; credit → destination placement &#x2F; completion &#x2F; memory ordering → consumer synchronization and recovery。</p>
+<h2 id="通信延迟的分解"><a href="#通信延迟的分解" class="headerlink" title="通信延迟的分解"></a>通信延迟的分解</h2><figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">T_visible = T_source_ready + T_launch_progress + T_stage_copy</span><br><span class="line">          + T_queue + T_serialize + T_propagate</span><br><span class="line">          + T_place + T_complete + T_consumer_wait</span><br><span class="line">          + T_recovery − T_hidden_overlap</span><br></pre></td></tr></table></figure>
 
 <table>
 <thead>
@@ -184,14 +176,14 @@ IconifyProviders = {
 <td>要分别检查 arrival &#x2F; placement &#x2F; completion &#x2F; visibility &#x2F; execution 五种顺序；协议可能只保证一部分，其余由 runtime、memory model 或 kernel 补齐</td>
 </tr>
 </tbody></table>
-<p><img src="/Blogs/images/posts/communication-stack/fig-05.png" alt="五类证据与横向安全条件" loading="lazy"></p>
 <p>还有两个横向条件不属于任何单一层：</p>
 <ul>
 <li><strong>Buffer ownership &#x2F; lifetime</strong>：即使五类证据都满足，A 过早复用 source buffer，或 B 的 target slot 已被下一轮覆盖，B 仍不能安全消费；</li>
 <li><strong>stale signal</strong>：buffer 复用后，上一轮迟到的 completion、flag 或 counter 不能被解释成当前 generation 的 ready，发布条件必须带可验证的 generation &#x2F; epoch &#x2F; phase 或等价保护。</li>
 </ul>
 <p>这五类证据可以由同一个 counter、fence 或 completion record 一次性发布，也可以由多个层次分别维护。</p>
-<h2 id="数据跨过哪些边界"><a href="#数据跨过哪些边界" class="headerlink" title="数据跨过哪些边界"></a>数据跨过哪些边界</h2><h3 id="节点内的三条路径"><a href="#节点内的三条路径" class="headerlink" title="节点内的三条路径"></a>节点内的三条路径</h3><table>
+<h2 id="数据跨过哪些边界"><a href="#数据跨过哪些边界" class="headerlink" title="数据跨过哪些边界"></a>数据跨过哪些边界</h2><p><img src="/Blogs/images/posts/communication-stack/fig-01.png" alt="NVL72 compute tray 的 GPU、CPU 与 NVLink 交换拓扑" loading="lazy"></p>
+<h3 id="节点内的三条路径"><a href="#节点内的三条路径" class="headerlink" title="节点内的三条路径"></a>节点内的三条路径</h3><table>
 <thead>
 <tr>
 <th>路径</th>
@@ -217,8 +209,7 @@ IconifyProviders = {
 </tbody></table>
 <p>第三条最容易被忽略：runtime 在 peer access、IOMMU 映射或内存注册不支持时自动退回 staging，上层通常只看见 collective&#x2F;P2P 变慢。现象是 host memory traffic 与 GPU copy engine 活跃、NIC 仍接近原速、timeline 出现 <code>HBM→host</code> 与 <code>host→HBM</code> 两段。</p>
 <p>判断拓扑时至少问五个问题：哪些 GPU&#x2F;NIC&#x2F;CPU socket&#x2F;PCIe switch 构成同一个高带宽低延迟域、域内是否均匀；正反向路径的 hop&#x2F;带宽&#x2F;延迟&#x2F;拥塞是否对称；每个 NIC 连到哪个 PCIe switch &#x2F; root complex &#x2F; NUMA domain、与哪些 GPU 有直接 peer-DMA 路径；哪些 link &#x2F; uplink &#x2F; fabric edge 存在 oversubscription；离开这个域后 addressability、ownership、completion、ordering、visibility 与 failure boundary 发生什么变化。<strong>仅凭一张厂商拓扑图无法预测真实通信时间</strong>，必须把 topology、rank mapping、实际 route、GPU-NIC affinity、per-link bytes&#x2F;queue 与 per-rank completion time 对齐。</p>
-<h3 id="节点间：一条-RC-RDMA-WRITE-的事件链"><a href="#节点间：一条-RC-RDMA-WRITE-的事件链" class="headerlink" title="节点间：一条 RC RDMA WRITE 的事件链"></a>节点间：一条 RC RDMA WRITE 的事件链</h3><p><img src="/Blogs/images/posts/communication-stack/fig-06.png" alt="一条 RC RDMA WRITE 的端到端事件链" loading="lazy"></p>
-<p>支持 GPUDirect RDMA 时，payload 路径是 <code>HBM_A → 本地 GPU-RNIC I/O link → RNIC DMA/packet engine → transport → switch fabric → 远端 RNIC → 远端 GPU-RNIC link → HBM_B</code>。以发送方为主视角，一次 RC RDMA WRITE 可以拆成：</p>
+<h3 id="节点间：一条-RC-RDMA-WRITE-的事件链"><a href="#节点间：一条-RC-RDMA-WRITE-的事件链" class="headerlink" title="节点间：一条 RC RDMA WRITE 的事件链"></a>节点间：一条 RC RDMA WRITE 的事件链</h3><p>支持 GPUDirect RDMA 时，payload 路径是 <code>HBM_A → 本地 GPU-RNIC I/O link → RNIC DMA/packet engine → transport → switch fabric → 远端 RNIC → 远端 GPU-RNIC link → HBM_B</code>。以发送方为主视角，一次 RC RDMA WRITE 可以拆成：</p>
 <ul>
 <li><strong>setup</strong>：register MR &#x2F; establish QP（通常可摊销）；</li>
 <li><strong>post</strong>：write doorbell，RNIC 取 WQE；</li>
@@ -232,18 +223,19 @@ IconifyProviders = {
 <li><strong>optional publication</strong>：WRITE_WITH_IMM &#x2F; remote flag &#x2F; counter → consumer-side ordering &#x2F; acquire → consume。</li>
 </ul>
 <p>注意最后两步：CQE 是<strong>发送方</strong>的完成证据，publication 与 acquire 才是 B 的消费资格，中间不能画等号。</p>
-<h3 id="拓扑形态与路径选择"><a href="#拓扑形态与路径选择" class="headerlink" title="拓扑形态与路径选择"></a>拓扑形态与路径选择</h3><ul>
+<h3 id="拓扑形态与路径选择"><a href="#拓扑形态与路径选择" class="headerlink" title="拓扑形态与路径选择"></a>拓扑形态与路径选择</h3><p><img src="/Blogs/images/posts/communication-stack/fig-02.png" alt="TPU v4 的 3D torus 与 mesh 拓扑形态" loading="lazy"></p>
+<ul>
 <li><strong>Clos &#x2F; Fat Tree</strong>：路径多，ECMP 通常按 flow 选一条路。<code>path diversity</code>（拓扑上有多少条等价路径）不推出 <code>path selection</code>（如何映射一个 flow）与 <code>capacity balance</code>（给定 traffic matrix 后每个 cut&#x2F;uplink&#x2F;queue 是否有足够服务率）自动成立。两个长流 hash 碰撞到同一 spine 时会共享 uplink 与队列，另一条 spine 空闲也不会自动分担；增加 QP&#x2F;subflow&#x2F;channel 只有在确实映射成独立网络 flow 时才增加 hash 样本，且仍不保证均匀。</li>
 <li><strong>Torus &#x2F; Mesh</strong>：TPU v4 用 3D mesh 连接相邻芯片，可配置成 3D torus；<code>4×4×8</code>、<code>8×8×16</code>、<code>12×12×24</code> 这类 <code>2A=B=C</code> 或 <code>2A=2B=C</code> 的切片有针对 all-to-all 优化的 twisted torus 变体，一个 pod 由 4096 颗芯片组成。</li>
 <li><strong>Rail-optimized</strong>：在多 rail 物理拓扑之上用 endpoint placement、rank mapping 与 traffic policy 优化路径。规则 collective 尽量让同 local rank 使用匹配的 GPU-NIC-rail；动态 P2P &#x2F; EP token 则允许 PXN、本地转发、跨 rail 或备用路径。评估不能只看总端口带宽，还要看 rail utilization、GPU-NIC traffic、cross-rail&#x2F;PXN bytes、rank mapping 与 failure fallback。</li>
 <li><strong>ScaleUp vs ScaleOut</strong>：节点内专用 fabric 或 PCIe P2P 的 RTT 短、拓扑固定、故障域小，credit&#x2F;FEC&#x2F;link replay 能把瞬时错误限制在局部；一旦离开服务器，RNIC 成为网络入口，地址要注册保护，payload 被分段、排队、路由并在远端重新放置，状态扩展到 QP、transport、交换机队列与 runtime，RTT&#x2F;BDP、路径数量、拥塞、丢包、端点重启与恢复状态全部进入设计。真正的判据是：<strong>这个边界在哪里完成 ownership transfer，谁能证明 <code>x[i]</code> 已经可以被 B 消费。</strong></li>
 </ul>
-<p><img src="/Blogs/images/posts/communication-stack/fig-07.png" alt="每跨一个边界都要重新确认的证据链" loading="lazy"></p>
 <p>每跨一个边界都要重新确认：<code>ownership / address / permission → queue / backpressure → delivery / placement → completion / publication → visibility / acquire → error / recovery scope</code>。物理路径决定哪些资源会共享，拓扑与映射决定等待在哪里形成，协议边界决定哪些证据足以宣称「已到达」。</p>
-<h2 id="状态与控制由谁维护"><a href="#状态与控制由谁维护" class="headerlink" title="状态与控制由谁维护"></a>状态与控制由谁维护</h2><h3 id="两种边界契约"><a href="#两种边界契约" class="headerlink" title="两种边界契约"></a>两种边界契约</h3><p><strong>Memory &#x2F; Transaction</strong> 让调用者围绕地址或 tile 发起 load&#x2F;store&#x2F;atomic&#x2F;fence 或 copy，把地址翻译、请求排队、copy progress 与 fence 状态隐藏在 XPU、memory system 或 fabric endpoint 里；<strong>RDMA Message &#x2F; Verbs</strong> 要求调用者提交 SEND&#x2F;RECV&#x2F;WRITE&#x2F;READ&#x2F;atomic，提供已注册内存、lkey&#x2F;rkey、QP&#x2F;RQ 与 remote address，由 RNIC 维护 WQE、DMA、分段、ACK&#x2F;retry、replay&#x2F;reorder 与 CQ。</p>
+<h2 id="状态与控制由谁维护"><a href="#状态与控制由谁维护" class="headerlink" title="状态与控制由谁维护"></a>状态与控制由谁维护</h2><p><img src="/Blogs/images/posts/communication-stack/fig-03.png" alt="RC 路径下 proxy buffer、GPU 与 NIC 的数据通路" loading="lazy"></p>
+<h3 id="两种边界契约"><a href="#两种边界契约" class="headerlink" title="两种边界契约"></a>两种边界契约</h3><p><strong>Memory &#x2F; Transaction</strong> 让调用者围绕地址或 tile 发起 load&#x2F;store&#x2F;atomic&#x2F;fence 或 copy，把地址翻译、请求排队、copy progress 与 fence 状态隐藏在 XPU、memory system 或 fabric endpoint 里；<strong>RDMA Message &#x2F; Verbs</strong> 要求调用者提交 SEND&#x2F;RECV&#x2F;WRITE&#x2F;READ&#x2F;atomic，提供已注册内存、lkey&#x2F;rkey、QP&#x2F;RQ 与 remote address，由 RNIC 维护 WQE、DMA、分段、ACK&#x2F;retry、replay&#x2F;reorder 与 CQ。</p>
 <p>前者更容易嵌入 kernel dataflow，但可能占用 request queue、translation、copy engine 与同步状态；后者适合 bulk transfer、direct placement 与 routed fabric，但要付出 MR&#x2F;QP&#x2F;CQ 与 transport 控制状态。真正要比较的是从 producer ready 到 consumer start 的<strong>完整路径</strong>，以及每一层 completion &#x2F; publication &#x2F; acquire 提供了什么证据。</p>
 <p>常见的责任分布：link&#x2F;transport 观察 gap、duplicate 并触发 retry；endpoint&#x2F;DMA 维护 address、offset 与 buffer ownership；device&#x2F;NIC&#x2F;runtime 发布对应层次的 CQE、counter 或 signal；memory system 提供可见性与顺序机制；protocol&#x2F;runtime&#x2F;kernel 维护 sequence、phase 与 dependency。实际系统跨层协作，不存在固定单层 owner。</p>
-<h3 id="五种设计的状态归属"><a href="#五种设计的状态归属" class="headerlink" title="五种设计的状态归属"></a>五种设计的状态归属</h3><p><img src="/Blogs/images/posts/communication-stack/fig-08.png" alt="五种传输设计的状态归属对比" loading="lazy"></p>
+<h3 id="五种设计的状态归属"><a href="#五种设计的状态归属" class="headerlink" title="五种设计的状态归属"></a>五种设计的状态归属</h3><p><img src="/Blogs/images/posts/communication-stack/fig-04.png" alt="Falcon 的分层传输架构与职责" loading="lazy"></p>
 <table>
 <thead>
 <tr>
@@ -282,16 +274,16 @@ IconifyProviders = {
 <p>一条总规律：<strong>state down</strong>（更靠近硬件）带来更快反应、更低 CPU 负担，但硬件&#x2F;状态耦合更强；<strong>state up</strong>（更靠近软件）带来可编程性与易迭代，但 CPU 与尾延迟成本更高。没有脱离 workload、拓扑与故障模型的绝对赢家。</p>
 <h2 id="Workload-如何把流量变成等待"><a href="#Workload-如何把流量变成等待" class="headerlink" title="Workload 如何把流量变成等待"></a>Workload 如何把流量变成等待</h2><p>workload 是 <strong>traffic shape 与 wait-for graph 的生成器</strong>：它决定参与者集合、对象粒度、fan-in&#x2F;fan-out、依赖频率、能否分块或预取、何种 completion 才能解除下一条依赖，以及局部排队会不会传播成全局 stall。即使移动相同 bytes，AllReduce 形成所有 rank 必须等待的 reduction edge，pipeline activation 是一条强时序 P2P edge，KV miss 是带 identity 与 lifetime 的跨 tier object fetch，MoE dispatch&#x2F;combine 同时引入动态 routing、metadata、incast 与计算偏斜。</p>
 <p>分析顺序：<code>dependency → object/operation → traffic and state → progress/completion → wait-for graph 暴露的 critical path</code>。</p>
-<h3 id="Collective：reduction-放在哪里执行"><a href="#Collective：reduction-放在哪里执行" class="headerlink" title="Collective：reduction 放在哪里执行"></a>Collective：reduction 放在哪里执行</h3><p><img src="/Blogs/images/posts/communication-stack/fig-09.png" alt="Ring AllReduce 与 reduction 下沉" loading="lazy"></p>
-<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">Ring AllReduce per-rank traffic ≥ 2 × (p − 1) / p × message_size</span><br></pre></td></tr></table></figure>
+<h3 id="Collective：reduction-放在哪里执行"><a href="#Collective：reduction-放在哪里执行" class="headerlink" title="Collective：reduction 放在哪里执行"></a>Collective：reduction 放在哪里执行</h3><figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">Ring AllReduce per-rank traffic ≥ 2 × (p − 1) / p × message_size</span><br></pre></td></tr></table></figure>
 
 <p>普通 ring 把 chunk 沿端点逐跳传递，每一跳由 GPU 读入、reduce、再发出。固定、可结合、shape 规则的 AllReduce 更适合把 reduction 下沉到 NIC、DPU、switch 或 shared-memory fabric（如 switch&#x2F;fabric reduction 与 NVSwitch 上的 collective 机制）。观测要同时看 network bytes、GPU HBM traffic、communication-kernel SM time、tree setup、reduce-engine occupancy 与 fallback&#x2F;error count —— <strong>wire bytes 下降但 GPU 等待未降，瓶颈可能在 tree setup、completion 或结果分发，而不是 reduction 算力</strong>。</p>
-<h3 id="P2P-搬的是有生命周期的对象"><a href="#P2P-搬的是有生命周期的对象" class="headerlink" title="P2P 搬的是有生命周期的对象"></a>P2P 搬的是有生命周期的对象</h3><figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">object = payload + shape/layout + object/request id</span><br><span class="line">       + source/destination placement + ownership/lifetime</span><br><span class="line">       + completion/error state</span><br></pre></td></tr></table></figure>
+<h3 id="P2P-搬的是有生命周期的对象"><a href="#P2P-搬的是有生命周期的对象" class="headerlink" title="P2P 搬的是有生命周期的对象"></a>P2P 搬的是有生命周期的对象</h3><p><img src="/Blogs/images/posts/communication-stack/fig-05.png" alt="Mooncake Transfer Engine 与 Store 的分层架构" loading="lazy"></p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">object = payload + shape/layout + object/request id</span><br><span class="line">       + source/destination placement + ownership/lifetime</span><br><span class="line">       + completion/error state</span><br></pre></td></tr></table></figure>
 
 <p><code>send(ptr, bytes)</code> 只描述 payload 范围，没有回答接收端把它放到哪个请求、哪个 layer、哪个 token range，也没回答 sender 何时复用 buffer、receiver 超时后能否重试。PP activation 通常在一个 microbatch 后失效，KV 可能跨多个 decode step 复用，权重更新还要求版本与 ownership 一致 —— <strong>对象语义必须先于传输参数确定</strong>。</p>
 <p>围绕 KV 的几个系统正好展示分层：Mooncake 的 Transfer Engine 是数据移动层（按拓扑与可用后端选 RDMA&#x2F;TCP&#x2F;NVLink、提交批量&#x2F;分片传输、报告任务完成），Store 是之上的分布式对象缓存与生命周期层（key 到对象&#x2F;分片&#x2F;副本位置的映射、容量与 placement、复制、pin、淘汰、可见性）；TE 的传输完成<strong>不必然等于</strong> Store 中对象已提交可读。HiCache 进一步说明 <code>key / request / layer / token range / dtype / layout / version</code> 这类 metadata 决定 bytes 能否被安全复用，transfer 部分失败时不能提前发布 ready。DualPath 针对 PD 分离的入口不平衡，增加 <code>DE-read</code> 让 decode 侧通过自己的 SNIC 读 KV，把 PE-SNIC 与 DE-SNIC 聚合成可调度的存储带宽池；HiSparse 则把完整 KV 留在 host pinned memory，decode GPU 只保留固定大小 hot buffer，由 sparse-attention 选 top-k blocks 后按需 swap-in，代价是 top-k decision、host lookup、PCIe&#x2F;C2C transfer 与 LRU&#x2F;slot 管理。</p>
-<h3 id="EP-MoE：all-to-all-只是中间一段"><a href="#EP-MoE：all-to-all-只是中间一段" class="headerlink" title="EP &#x2F; MoE：all-to-all 只是中间一段"></a>EP &#x2F; MoE：all-to-all 只是中间一段</h3><p><img src="/Blogs/images/posts/communication-stack/fig-10.png" alt="一个 MoE token 的七步链路" loading="lazy"></p>
-<p>一个 token 要经历七步，dispatch 只是其中一段：</p>
+<p><img src="/Blogs/images/posts/communication-stack/fig-06.png" alt="DualPath 的 PE-read 与 DE-read 双路径" loading="lazy"></p>
+<h3 id="EP-MoE：all-to-all-只是中间一段"><a href="#EP-MoE：all-to-all-只是中间一段" class="headerlink" title="EP &#x2F; MoE：all-to-all 只是中间一段"></a>EP &#x2F; MoE：all-to-all 只是中间一段</h3><p>一个 token 要经历七步，dispatch 只是其中一段：</p>
 <ul>
 <li>router 选 top-k expert；</li>
 <li>count &#x2F; quota 决定每个 destination 的 token 数；</li>
@@ -311,6 +303,7 @@ IconifyProviders = {
 <li><strong>distributed kernel</strong>：由 host 启动一个或少数几个 GPU-resident persistent kernel，常驻 warp&#x2F;CTA 从 device-visible task queue 取 chunk，执行 produce → remote put&#x2F;get → publish ready，接收方 wait&#x2F;acquire → compute → release。协议必须分别定义 payload、completion 与 lifetime（对称地址或已注册 handle、谁发布 ready counter、receiver 用哪种 acquire&#x2F;fence、buffer 何时进入下一 phase、credit 耗尽谁等待、timeout&#x2F;分区&#x2F;重启&#x2F;unknown result 怎么恢复）。代价是常驻通信 warp 占用 SM、寄存器与 SMEM，并可能与主计算争用带宽。</li>
 <li><strong>端到端融合案例</strong>：一个 MoE 层可以把 EP dispatch &#x2F; remote pull、Linear1 gate&#x2F;up GEMM（FP8 × FP4）、SwiGLU + amax + FP8 重量化、Linear2 GEMM、远端 BF16 combine-buffer 写入与最终 top-k combine 放进同一个进度系统（persistent kernel + symmetric workspace + receive counters&#x2F;arrival masks + wave-and-phase scheduler + TMA&#x2F;TMEM&#x2F;two-CTA MMA）。其依据是：单层里通信总时间小于计算时间，融合后计算仍是主导瓶颈，因而系统能容忍更低的互联带宽。</li>
 </ul>
+<p><img src="/Blogs/images/posts/communication-stack/fig-07.png" alt="MegaMoe 中 dispatch、GEMM 与 combine 的融合时序" loading="lazy"></p>
 <h2 id="哪些开销在-Scaling-下进入-Critical-Path"><a href="#哪些开销在-Scaling-下进入-Critical-Path" class="headerlink" title="哪些开销在 Scaling 下进入 Critical Path"></a>哪些开销在 Scaling 下进入 Critical Path</h2><figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">exposed cost = total cost − safely hidden work − amortized work</span><br><span class="line">critical path = producer dependency → consumer start 的最长必要依赖链</span><br></pre></td></tr></table></figure>
 
 <p>开销分三类：setup &#x2F; restart bootstrap（communicator、QP &#x2F; resource state）、steady state（bytes、RTT&#x2F;BDP、queue、progress、contention）、failure &#x2F; operations（detect、recover、diagnose、restart）。最终衡量的是 <strong>consumer-visible time &#x2F; goodput</strong>。</p>
@@ -319,9 +312,9 @@ IconifyProviders = {
 <li><strong>NCCLX &#x2F; CTran</strong>：把 collective library 变成可编程、可扩展的通信层，API 覆盖 host-initiated、带 GPU-resident metadata 的 host API 与 device-initiated API；CTran 提供 NVLink、IB&#x2F;RoCE 与 socket backend，支持 collective、P2P、RMA、zero-copy&#x2F;SM-free 与 fault-tolerant collective。</li>
 <li><strong>100K+ GPU 生产栈</strong>：multi-building RTT 最高约为 intra-rack 的 30 倍；MoE 的 bursty all-to-all 造成瞬时热点；硬件故障从 anomaly 变成 frequent event；初始化、HBM&#x2F;QP footprint、BDP flow control、诊断、profiling 与 scale testing 一起进入生命周期。</li>
 </ul>
-<p><img src="/Blogs/images/posts/communication-stack/fig-11.png" alt="三条路线把状态放在哪里" loading="lazy"></p>
 <p>三种切入点的差别是状态落点：MRC 把路径健康、负载均衡与选择性恢复下沉到 endpoint&#x2F;path；NCCLX 把 API、算法、progress 与资源管理上移到可编程 library &#x2F; host transport；100K+ GPU 的工作把 init、资源、流控、诊断与测试当作同一条生产闭环。规模放大后的几组乘法关系值得记住：<code>rare failure × 100K endpoints → routine recovery</code>、<code>per-rank state × communicators → HBM/QP footprint</code>、<code>RTT heterogeneity × bursty traffic → BDP/queue/tail</code>、<code>cascading timeout × synchronization → 诊断与可观测性</code>、<code>startup/restart → training goodput</code>。</p>
-<h2 id="如果重新划分边界会怎样"><a href="#如果重新划分边界会怎样" class="headerlink" title="如果重新划分边界会怎样"></a>如果重新划分边界会怎样</h2><p>Decode 之所以逼迫重画边界，是因为每轮只生成少量 token，却反复读取权重、访问不断增长的 KV cache，并可能等待跨芯片小消息：prefill 更接近 compute-bound，decode 更接近 memory&#x2F;latency-bound（batch、序列长度、量化与并行策略都会改变这条 roofline）。于是 KV 被分成 <code>G1 HBM（active decode KV）→ G2 DRAM（staging/warm）→ G3 local SSD（node-local warm）→ G3.5 pod tier → G4 shared storage（durable/cold）</code>，指标也从单纯吞吐变成 TTFT、TPOT、tokens&#x2F;s&#x2F;user、KV capacity、fabric tail 与 power。</p>
+<h2 id="如果重新划分边界会怎样"><a href="#如果重新划分边界会怎样" class="headerlink" title="如果重新划分边界会怎样"></a>如果重新划分边界会怎样</h2><p><img src="/Blogs/images/posts/communication-stack/fig-08.png" alt="Blackwell 与 Rubin 的 counted writes 通信路径对比" loading="lazy"></p>
+<p>Decode 之所以逼迫重画边界，是因为每轮只生成少量 token，却反复读取权重、访问不断增长的 KV cache，并可能等待跨芯片小消息：prefill 更接近 compute-bound，decode 更接近 memory&#x2F;latency-bound（batch、序列长度、量化与并行策略都会改变这条 roofline）。于是 KV 被分成 <code>G1 HBM（active decode KV）→ G2 DRAM（staging/warm）→ G3 local SSD（node-local warm）→ G3.5 pod tier → G4 shared storage（durable/cold）</code>，指标也从单纯吞吐变成 TTFT、TPOT、tokens&#x2F;s&#x2F;user、KV capacity、fabric tail 与 power。</p>
 <p>一组责任划分：CPU 承担 orchestration &#x2F; control &#x2F; system memory，GPU 承担 tensor compute &#x2F; HBM &#x2F; kernel dataflow，DPU&#x2F;NIC 承担 I&#x2F;O &#x2F; isolation &#x2F; DMA&#x2F;transport offload。四条移动边界的路线各有代价：</p>
 <ul>
 <li><strong>Cerebras</strong>：wafer-scale fabric + local SRAM 减少细粒度片间 movement；WSE-3 约 <code>44 GB</code> SRAM&#x2F;wafer、约 <code>43 PB/s</code> 聚合片上带宽、约 <code>2.4 Tb/s</code> off-wafer I&#x2F;O，但 SRAM 容量与 off-wafer I&#x2F;O 成为更硬的约束。<strong>Groq 式设计</strong>把 ordering&#x2F;progress 决策前移到 compiler&#x2F;static schedule 与 spatial dataflow，代价是动态请求、容量与外部网络仍需运行时处理。</li>
@@ -329,7 +322,6 @@ IconifyProviders = {
 <li><strong>HBF + PNM + 3D stacking + 低延迟互联</strong>：HBF 把冷权重&#x2F;冷 context 的容量边界外移，代价是页延迟、写寿命与写放大；PNM 把 filter&#x2F;transpose&#x2F;reduce 靠近内存，减少搬运，代价是分片、编程与一致性&#x2F;完成语义；3D stacking 提高带宽密度但带来散热与封装约束；低延迟 fabric 缩短小消息 dispatch&#x2F;completion。</li>
 <li><strong>NetDAM</strong>：把 PNM 与部分 collective&#x2F;data movement 放到网络边缘，memory 直接挂网络侧，用可编程 in-memory ISA 做 vector&#x2F;reduce。它不是透明远端 RAM，而是「网络边缘的可编程数据平面」—— 必须新增 operation identity、capability、ordering、completion、backpressure、重复执行、unknown result、partial failure 与 recovery 的责任账本，MoE 场景还要保存 token、expert、sequence 与归约状态。</li>
 </ul>
-<p><img src="/Blogs/images/posts/communication-stack/fig-12.png" alt="重画边界后的六种代价" loading="lazy"></p>
 <p>对每个新边界，都要重新画 <strong>payload &#x2F; control-metadata &#x2F; completion-publication</strong> 三类逻辑角色、标出 recovery 闭环，再计算 compute、metadata、buffer、staleness、failure 与 thermal cost。减少一种边界，往往只是把成本换成另一种更硬的约束。</p>
 <h2 id="收束"><a href="#收束" class="headerlink" title="收束"></a>收束</h2><p>通信栈的产出不是「把 bytes 送到了」，而是一份 readiness contract：producer 与 consumer 之间的依赖被转成可验证、可推进、可恢复的证据链。无论协议把状态放在 RNIC、endpoint、CPU engine 还是 compiler，判断标准始终是同一组问题 —— 谁观察问题、谁保存状态、谁推进数据、谁控制拥塞、谁发布终态、谁承担面积&#x2F;CPU&#x2F;HBM&#x2F;复杂度与恢复成本。</p>
 <p>落到工程上，最有用的是那套诊断顺序：先看平均 &#x2F; P99 &#x2F; P999 与最大 rank 时间，再在 per-rank timeline 找第一个偏离者，沿 producer、path、queue、retry、completion 查因果，同时看其他 rank 的 idle &#x2F; barrier gap。<strong>优化平均值而不缩短最长依赖，性能不会变好。</strong></p>
