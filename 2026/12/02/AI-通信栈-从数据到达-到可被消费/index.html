@@ -1,0 +1,346 @@
+<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="theme-color" content="#0078E7"><meta name="author" content="老于真的不老"><meta name="copyright" content="老于真的不老"><meta name="generator" content="Hexo 7.3.0"><meta name="theme" content="hexo-theme-yun"><title>AI 通信栈：从「数据到达」到「可被消费」的六个问题 | 老于真的不老の随笔</title><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@900&amp;display=swap" media="print" onload="this.media='all'"><link rel="stylesheet" href="https://fastly.jsdelivr.net/npm/star-markdown-css@0.4.1/dist/yun/yun-markdown.min.css"><link rel="stylesheet" href="https://fastly.jsdelivr.net/npm/prism-theme-vars/base.css"><script src="https://fastly.jsdelivr.net/npm/scrollreveal/dist/scrollreveal.min.js" defer></script><script>function initScrollReveal() {
+  [".post-card",".markdown-body img"].forEach((target)=> {
+    ScrollReveal().reveal(target);
+  })
+}
+document.addEventListener("DOMContentLoaded", initScrollReveal);
+document.addEventListener("pjax:success", initScrollReveal);
+</script><link rel="icon" type="image/svg+xml" href="/Blogs/yun.svg"><link rel="mask-icon" href="/Blogs/yun.svg" color="#0078E7"><link rel="preload" href="/Blogs/css/hexo-theme-yun.css" as="style"><link rel="prefetch" href="/Blogs/js/sidebar.js" as="script"><link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin><link rel="preconnect" href="https://fastly.jsdelivr.net/npm/" crossorigin><script id="yun-config">
+    window.Yun = {}
+    window.CONFIG = {"hostname":"carlyuhq.github.io","root":"/Blogs/","title":"云游君的小站","version":"1.10.11","mode":"auto","copycode":true,"page":{"isPost":true},"i18n":{"placeholder":"搜索...","empty":"找不到您查询的内容: ${query}","hits":"找到 ${hits} 条结果","hits_time":"找到 ${hits} 条结果（用时 ${time} 毫秒）"},"anonymous_image":"https://cdn.yunyoujun.cn/img/avatar/none.jpg","say":{"api":"https://el-bot-api.vercel.app/api/words/young"},"fireworks":{"colors":null},"vendors":{"host":"https://fastly.jsdelivr.net/npm/","darken":"https://fastly.jsdelivr.net/npm/darken@1.5.0"}};
+  </script><link rel="stylesheet" href="/Blogs/css/hexo-theme-yun.css"><script src="/Blogs/js/hexo-theme-yun.js" type="module"></script><link rel="alternate" href="/Blogs/atom.xml" title="老于真的不老の随笔" type="application/atom+xml"><meta name="description" content="单 GPU 内部，数据是否就绪由 compiler、warp scheduler、scoreboard、pipeline、barrier、copy engine 和内存层次共同保证。把同一个问题扩展到 GPU 之间，producer 与 consumer 不再位于同一块 GPU 上，数据可能要跨过 GPU fabric、NVLink&#x2F;NVSwitch、PCIe、RNIC、RDMA tra">
+<meta property="og:type" content="article">
+<meta property="og:title" content="AI 通信栈：从「数据到达」到「可被消费」的六个问题">
+<meta property="og:url" content="https://carlyuhq.github.io/2026/12/02/AI-%E9%80%9A%E4%BF%A1%E6%A0%88-%E4%BB%8E%E6%95%B0%E6%8D%AE%E5%88%B0%E8%BE%BE-%E5%88%B0%E5%8F%AF%E8%A2%AB%E6%B6%88%E8%B4%B9/index.html">
+<meta property="og:site_name" content="老于真的不老の随笔">
+<meta property="og:description" content="单 GPU 内部，数据是否就绪由 compiler、warp scheduler、scoreboard、pipeline、barrier、copy engine 和内存层次共同保证。把同一个问题扩展到 GPU 之间，producer 与 consumer 不再位于同一块 GPU 上，数据可能要跨过 GPU fabric、NVLink&#x2F;NVSwitch、PCIe、RNIC、RDMA tra">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/communication-stack/fig-01.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/communication-stack/fig-02.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/communication-stack/fig-03.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/communication-stack/fig-04.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/communication-stack/fig-05.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/communication-stack/fig-06.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/communication-stack/fig-07.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/communication-stack/fig-08.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/communication-stack/fig-09.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/communication-stack/fig-10.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/communication-stack/fig-11.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/communication-stack/fig-12.png">
+<meta property="article:published_time" content="2026-12-02T04:00:00.000Z">
+<meta property="article:modified_time" content="2026-12-02T03:49:53.860Z">
+<meta property="article:author" content="老于真的不老">
+<meta property="article:tag" content="GPU">
+<meta property="article:tag" content="内存层次">
+<meta property="article:tag" content="RDMA">
+<meta property="article:tag" content="通信栈">
+<meta property="article:tag" content="NVLink">
+<meta property="article:tag" content="Collective">
+<meta property="article:tag" content="MoE">
+<meta property="article:tag" content="ScaleUp">
+<meta property="article:tag" content="ScaleOut">
+<meta property="article:tag" content="Critical Path">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://carlyuhq.github.io/Blogs/images/posts/communication-stack/fig-01.png"><script>(function() {
+  if (CONFIG.mode !== 'auto') return
+  const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+  const setting = localStorage.getItem('darken-mode') || 'auto'
+  if (setting === 'dark' || (prefersDark && setting !== 'light'))
+    document.documentElement.classList.toggle('dark', true)
+})()</script></head><body><script src="https://code.iconify.design/2/2.1.1/iconify.min.js"></script><script>// Define global variable
+IconifyProviders = {
+  // Empty prefix: overwrite default API provider configuration
+  '': {
+    // Use custom API first, use Iconify public API as backup
+    resources: [
+        'https://api.iconify.design',
+    ],
+    // Wait for 1 second before switching API hosts
+    rotate: 1000,
+  },
+};</script><script defer src="https://fastly.jsdelivr.net/npm/animejs@latest"></script><script defer src="/Blogs/js/ui/fireworks.js" type="module"></script><canvas class="fireworks"></canvas><div class="container"><a class="sidebar-toggle hty-icon-button" id="menu-btn"><div class="hamburger hamburger--spin" type="button"><span class="hamburger-box"><span class="hamburger-inner"></span></span></div></a><div class="sidebar-toggle sidebar-overlay"></div><aside class="sidebar"><script src="/Blogs/js/sidebar.js" type="module"></script><ul class="sidebar-nav"><li class="sidebar-nav-item sidebar-nav-toc hty-icon-button sidebar-nav-active" data-target="post-toc-wrap" title="文章目录"><span class="icon iconify" data-icon="ri:list-ordered"></span></li><li class="sidebar-nav-item sidebar-nav-overview hty-icon-button" data-target="site-overview-wrap" title="站点概览"><span class="icon iconify" data-icon="ri:passport-line"></span></li></ul><div class="sidebar-panel" id="site-overview-wrap"><div class="site-info fix-top"><a class="site-author-avatar" href="/Blogs/about/" title="老于真的不老"><img width="96" loading="lazy" src="/Blogs/yun.png" alt="老于真的不老"></a><div class="site-author-name"><a href="/Blogs/about/">老于真的不老</a></div><span class="site-name">老于真的不老の随笔</span><sub class="site-subtitle">紫荆花开，岁月如歌</sub><div class="site-description">致我们终将逝去的青春</div></div><nav class="site-state"><a class="site-state-item hty-icon-button icon-home" href="/Blogs/" title="首页"><span class="site-state-item-icon"><span class="icon iconify" data-icon="ri:home-4-line"></span></span></a><div class="site-state-item"><a href="/Blogs/archives/" title="归档"><span class="site-state-item-icon"><span class="icon iconify" data-icon="ri:archive-line"></span></span><span class="site-state-item-count">6</span></a></div><div class="site-state-item"><a href="/Blogs/categories/" title="分类"><span class="site-state-item-icon"><span class="icon iconify" data-icon="ri:folder-2-line"></span></span><span class="site-state-item-count">1</span></a></div><div class="site-state-item"><a href="/Blogs/tags/" title="标签"><span class="site-state-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="site-state-item-count">39</span></a></div><a class="site-state-item hty-icon-button" target="_blank" rel="noopener" href="https://yun.yunyoujun.cn" title="文档"><span class="site-state-item-icon"><span class="icon iconify" data-icon="ri:settings-line"></span></span></a></nav><hr style="margin-bottom:0.5rem"><hr style="margin:0.5rem 1rem"><div class="links"><a class="links-item hty-icon-button" href="/Blogs/links/" title="我的小伙伴们" style="color:dodgerblue"><span class="icon iconify" data-icon="ri:genderless-line"></span></a></div><br><a class="links-item hty-icon-button" id="toggle-mode-btn" href="javascript:;" title="Mode" style="color: #f1cb64"><span class="icon iconify" data-icon="ri:contrast-2-line"></span></a></div><div class="sidebar-panel sidebar-panel-active" id="post-toc-wrap"><div class="post-toc"><div class="post-toc-content"><ol class="toc"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BB%8E%E3%80%8C%E5%88%B0%E8%BE%BE%E3%80%8D%E5%88%B0%E3%80%8C%E5%8F%AF%E6%B6%88%E8%B4%B9%E3%80%8D"><span class="toc-number">1.</span> <span class="toc-text">从「到达」到「可消费」</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%A6%82%E8%A7%88%EF%BC%9A%E5%85%AD%E4%B8%AA%E9%97%AE%E9%A2%98"><span class="toc-number">2.</span> <span class="toc-text">概览：六个问题</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%80%E6%AC%A1%E8%B0%83%E7%94%A8%E4%B8%8B%E8%97%8F%E7%9D%80%E7%9A%84%E5%B7%A5%E4%BD%9C"><span class="toc-number">3.</span> <span class="toc-text">一次调用下藏着的工作</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%80%9A%E4%BF%A1%E5%BB%B6%E8%BF%9F%E7%9A%84%E5%88%86%E8%A7%A3"><span class="toc-number">4.</span> <span class="toc-text">通信延迟的分解</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BB%80%E4%B9%88%E6%89%8D%E5%8F%AB%E5%8F%AF%E6%B6%88%E8%B4%B9"><span class="toc-number">5.</span> <span class="toc-text">什么才叫可消费</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%95%B0%E6%8D%AE%E8%B7%A8%E8%BF%87%E5%93%AA%E4%BA%9B%E8%BE%B9%E7%95%8C"><span class="toc-number">6.</span> <span class="toc-text">数据跨过哪些边界</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E8%8A%82%E7%82%B9%E5%86%85%E7%9A%84%E4%B8%89%E6%9D%A1%E8%B7%AF%E5%BE%84"><span class="toc-number">6.1.</span> <span class="toc-text">节点内的三条路径</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E8%8A%82%E7%82%B9%E9%97%B4%EF%BC%9A%E4%B8%80%E6%9D%A1-RC-RDMA-WRITE-%E7%9A%84%E4%BA%8B%E4%BB%B6%E9%93%BE"><span class="toc-number">6.2.</span> <span class="toc-text">节点间：一条 RC RDMA WRITE 的事件链</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E6%8B%93%E6%89%91%E5%BD%A2%E6%80%81%E4%B8%8E%E8%B7%AF%E5%BE%84%E9%80%89%E6%8B%A9"><span class="toc-number">6.3.</span> <span class="toc-text">拓扑形态与路径选择</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E7%8A%B6%E6%80%81%E4%B8%8E%E6%8E%A7%E5%88%B6%E7%94%B1%E8%B0%81%E7%BB%B4%E6%8A%A4"><span class="toc-number">7.</span> <span class="toc-text">状态与控制由谁维护</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E4%B8%A4%E7%A7%8D%E8%BE%B9%E7%95%8C%E5%A5%91%E7%BA%A6"><span class="toc-number">7.1.</span> <span class="toc-text">两种边界契约</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E4%BA%94%E7%A7%8D%E8%AE%BE%E8%AE%A1%E7%9A%84%E7%8A%B6%E6%80%81%E5%BD%92%E5%B1%9E"><span class="toc-number">7.2.</span> <span class="toc-text">五种设计的状态归属</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#Workload-%E5%A6%82%E4%BD%95%E6%8A%8A%E6%B5%81%E9%87%8F%E5%8F%98%E6%88%90%E7%AD%89%E5%BE%85"><span class="toc-number">8.</span> <span class="toc-text">Workload 如何把流量变成等待</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#Collective%EF%BC%9Areduction-%E6%94%BE%E5%9C%A8%E5%93%AA%E9%87%8C%E6%89%A7%E8%A1%8C"><span class="toc-number">8.1.</span> <span class="toc-text">Collective：reduction 放在哪里执行</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#P2P-%E6%90%AC%E7%9A%84%E6%98%AF%E6%9C%89%E7%94%9F%E5%91%BD%E5%91%A8%E6%9C%9F%E7%9A%84%E5%AF%B9%E8%B1%A1"><span class="toc-number">8.2.</span> <span class="toc-text">P2P 搬的是有生命周期的对象</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#EP-MoE%EF%BC%9Aall-to-all-%E5%8F%AA%E6%98%AF%E4%B8%AD%E9%97%B4%E4%B8%80%E6%AE%B5"><span class="toc-number">8.3.</span> <span class="toc-text">EP &#x2F; MoE：all-to-all 只是中间一段</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#Locality-%E4%B8%8E-Overlap%EF%BC%9A%E5%8F%AA%E8%83%BD%E9%9A%90%E8%97%8F%E4%BE%9D%E8%B5%96%E5%85%81%E8%AE%B8%E7%9A%84%E9%82%A3%E4%B8%80%E6%AE%B5"><span class="toc-number">8.4.</span> <span class="toc-text">Locality 与 Overlap：只能隐藏依赖允许的那一段</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%93%AA%E4%BA%9B%E5%BC%80%E9%94%80%E5%9C%A8-Scaling-%E4%B8%8B%E8%BF%9B%E5%85%A5-Critical-Path"><span class="toc-number">9.</span> <span class="toc-text">哪些开销在 Scaling 下进入 Critical Path</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%A6%82%E6%9E%9C%E9%87%8D%E6%96%B0%E5%88%92%E5%88%86%E8%BE%B9%E7%95%8C%E4%BC%9A%E6%80%8E%E6%A0%B7"><span class="toc-number">10.</span> <span class="toc-text">如果重新划分边界会怎样</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%94%B6%E6%9D%9F"><span class="toc-number">11.</span> <span class="toc-text">收束</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%BB%B6%E4%BC%B8%E9%98%85%E8%AF%BB"><span class="toc-number">12.</span> <span class="toc-text">延伸阅读</span></a></li></ol></div></div></div></aside><main class="sidebar-translate" id="content"><div id="post"><article class="hty-card post-block" itemscope itemtype="https://schema.org/Article" style="--smc-primary:#0078E7;"><link itemprop="mainEntityOfPage" href="https://carlyuhq.github.io/Blogs/2026/12/02/AI-%E9%80%9A%E4%BF%A1%E6%A0%88-%E4%BB%8E%E6%95%B0%E6%8D%AE%E5%88%B0%E8%BE%BE-%E5%88%B0%E5%8F%AF%E8%A2%AB%E6%B6%88%E8%B4%B9/"><span hidden itemprop="author" itemscope itemtype="https://schema.org/Person"><meta itemprop="name" content="老于真的不老"><meta itemprop="description"></span><span hidden itemprop="publisher" itemscope itemtype="https://schema.org/Organization"><meta itemprop="name" content="老于真的不老の随笔"></span><header class="post-header"><h1 class="post-title" itemprop="name headline">AI 通信栈：从「数据到达」到「可被消费」的六个问题</h1><div class="post-meta"><div class="post-time"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:calendar-line"></span></span> <time title="创建时间：2026-12-02 12:00:00" itemprop="dateCreated datePublished" datetime="2026-12-02T12:00:00+08:00">2026-12-02</time></div><div class="post-classify"><span class="post-category"> <span class="post-meta-item-icon" style="margin-right:3px;"><span class="icon iconify" data-icon="ri:folder-line"></span></span><span itemprop="about" itemscope itemtype="https://schema.org/Thing"><a class="category-item" href="/Blogs/categories/%E6%8A%80%E6%9C%AF%E7%AC%94%E8%AE%B0/" style="--text-color:var(--hty-text-color)" itemprop="url" rel="index"><span itemprop="text">技术笔记</span></a></span></span><span class="post-tag"><span class="post-meta-divider">-</span><a class="tag-item" href="/Blogs/tags/GPU/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">GPU</span></a><a class="tag-item" href="/Blogs/tags/%E5%86%85%E5%AD%98%E5%B1%82%E6%AC%A1/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">内存层次</span></a><a class="tag-item" href="/Blogs/tags/RDMA/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">RDMA</span></a><a class="tag-item" href="/Blogs/tags/%E9%80%9A%E4%BF%A1%E6%A0%88/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">通信栈</span></a><a class="tag-item" href="/Blogs/tags/NVLink/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">NVLink</span></a><a class="tag-item" href="/Blogs/tags/Collective/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">Collective</span></a><a class="tag-item" href="/Blogs/tags/MoE/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">MoE</span></a><a class="tag-item" href="/Blogs/tags/ScaleUp/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">ScaleUp</span></a><a class="tag-item" href="/Blogs/tags/ScaleOut/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">ScaleOut</span></a><a class="tag-item" href="/Blogs/tags/Critical-Path/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">Critical Path</span></a></span></div></div></header><section class="post-body" itemprop="articleBody"><div class="post-content markdown-body"><p>单 GPU 内部，数据是否就绪由 compiler、warp scheduler、scoreboard、pipeline、barrier、copy engine 和内存层次共同保证。把同一个问题扩展到 GPU 之间，producer 与 consumer 不再位于同一块 GPU 上，数据可能要跨过 GPU fabric、NVLink&#x2F;NVSwitch、PCIe、RNIC、RDMA transport 与交换网络；原本局限在单 GPU 内的 readiness、ordering、completion、visibility，现在必须跨设备、地址域、队列、协议乃至故障域继续成立。</p>
+<p>于是「一次 send」变成两个问题：一块 tensor chunk 从 GPU A 到 GPU B 到底经过了什么路径？GPU B 凭什么判断这块数据已经可以被 consumer kernel 正确使用？</p>
+<span id="more"></span>
+
+<h2 id="从「到达」到「可消费」"><a href="#从「到达」到「可消费」" class="headerlink" title="从「到达」到「可消费」"></a>从「到达」到「可消费」</h2><p><img src="/Blogs/images/posts/communication-stack/fig-01.png" alt="可消费性需要区分的五类证据" loading="lazy"></p>
+<p><strong>数据到达某个端点，并不等于它已经可以被消费。</strong> 至少要区分五类条件：</p>
+<ul>
+<li><strong>Delivery</strong>：必要的 packet 或 fragment 是否到达协议定义的接收端点？</li>
+<li><strong>Placement</strong>：bytes 是否写入正确的目标 buffer、offset 与 generation？</li>
+<li><strong>Completion</strong>：本层定义的传输或发布义务是否已经结束？</li>
+<li><strong>Visibility</strong>：目标 GPU 的 memory system 是否已经能观察到这些写入？</li>
+<li><strong>Ordering</strong>：payload、completion signal、fence 与 consumer launch 之间是否满足必要的先后关系？</li>
+</ul>
+<p>尤其要记住：<strong>sender-side completion 不等于 remote consumability</strong>。本地 CQE、DMA 完成或 packet 到达，都不意味着 B 的 consumer kernel 已经可以观察并使用目标数据。以一次 RDMA Write 为例，完整链路是「A 写完 source buffer → 提交 WQE → 发送方 CQE → transport ACK → B 的 RNIC 把 bytes 写入目标 buffer → runtime 发布 ready signal &#x2F; counter → B 的 consumer 执行 acquire&#x2F;wait → B 安全读取并计算」，任何一层都只是其中一段。</p>
+<p>支撑这些条件的系统状态包括 sequence、offset、buffer ownership、credit、ACK、reorder、completion、memory ordering、timeout 与 recovery。通信栈向上层隐藏了大量工作，但<strong>隐藏不等于消除</strong>：这些状态仍然占用 GPU、CPU、NIC、交换机、HBM、片上 SRAM、队列与执行时间。真正的设计问题是：这些状态和控制责任放在哪里。</p>
+<h2 id="概览：六个问题"><a href="#概览：六个问题" class="headerlink" title="概览：六个问题"></a>概览：六个问题</h2><p><img src="/Blogs/images/posts/communication-stack/fig-02.png" alt="六个问题的整体脉络" loading="lazy"></p>
+<p>整条线索可以拆成六问，彼此层层递进：</p>
+<ul>
+<li>什么才叫可消费 —— 五类证据分别证明什么？</li>
+<li>数据跨过哪些边界 —— HBM、GPU fabric、PCIe、NIC、RDMA 与交换机之间发生了什么？</li>
+<li>状态与控制由谁维护 —— 可靠性、顺序、拥塞、progress 与故障状态在哪些层维护？</li>
+<li>Workload 如何把流量变成等待 —— Ring、All-to-All、MoE、P2P&#x2F;KV 与 distributed kernel 各自让谁等待谁？</li>
+<li>哪些开销会进入 Critical Path —— 启动&#x2F;重启、稳态执行、故障检测恢复为何在大规模下不可忽略？</li>
+<li>如果重新划分边界会怎样 —— 改变 compute、memory 与 interconnect 的落点后，责任如何重新划分？</li>
+</ul>
+<p>通信栈的核心工作，是把 producer-consumer 依赖转成<strong>可验证、可推进、可恢复的 readiness contract</strong>：数据位于正确位置、满足必要的顺序与可见性条件、且 consumer 能安全使用。不同协议、runtime 与硬件架构的根本差异，在于这份 contract 的状态与控制被放在哪个边界，以及系统为此承担了什么成本。</p>
+<h2 id="一次调用下藏着的工作"><a href="#一次调用下藏着的工作" class="headerlink" title="一次调用下藏着的工作"></a>一次调用下藏着的工作</h2><p><img src="/Blogs/images/posts/communication-stack/fig-03.png" alt="一次调用背后的隐藏工作清单" loading="lazy"></p>
+<p>上层看到的是 <code>send(ptr, bytes)</code> 或一次 collective，下面却压着十余层责任：workload dependency → framework graph &#x2F; parallel strategy → collective、P2P、EP 或 object API → algorithm &#x2F; channel &#x2F; chunk schedule → CPU 或 GPU execution and progress → memory readiness &#x2F; staging &#x2F; registration &#x2F; DMA → transport connection &#x2F; congestion &#x2F; reliability → packetization &#x2F; path selection &#x2F; switch queues → link serialization &#x2F; FEC &#x2F; replay &#x2F; credit → destination placement &#x2F; completion &#x2F; memory ordering → consumer synchronization and recovery。</p>
+<h2 id="通信延迟的分解"><a href="#通信延迟的分解" class="headerlink" title="通信延迟的分解"></a>通信延迟的分解</h2><p><img src="/Blogs/images/posts/communication-stack/fig-04.png" alt="通信延迟 T_visible 的逐项分解" loading="lazy"></p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">T_visible = T_source_ready + T_launch_progress + T_stage_copy</span><br><span class="line">          + T_queue + T_serialize + T_propagate</span><br><span class="line">          + T_place + T_complete + T_consumer_wait</span><br><span class="line">          + T_recovery − T_hidden_overlap</span><br></pre></td></tr></table></figure>
+
+<table>
+<thead>
+<tr>
+<th>项</th>
+<th>对应开销</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>T_source_ready</code></td>
+<td>等生产者写完 &#x2F; 布局准备</td>
+</tr>
+<tr>
+<td><code>T_launch_progress</code></td>
+<td>launch、post、poll、doorbell</td>
+</tr>
+<tr>
+<td><code>T_stage_copy</code></td>
+<td>staging、pack、registration、DMA setup</td>
+</tr>
+<tr>
+<td><code>T_queue</code></td>
+<td>endpoint &#x2F; NIC &#x2F; switch 排队</td>
+</tr>
+<tr>
+<td><code>T_serialize</code></td>
+<td>bytes ÷ 有效链路速率</td>
+</tr>
+<tr>
+<td><code>T_propagate</code></td>
+<td>线缆、交换跳数、PHY&#x2F;FEC</td>
+</tr>
+<tr>
+<td><code>T_place</code></td>
+<td>乱序重组、目标写入、cache&#x2F;memory commit</td>
+</tr>
+<tr>
+<td><code>T_complete</code></td>
+<td>ACK、counter、CQE、fence</td>
+</tr>
+<tr>
+<td><code>T_consumer_wait</code></td>
+<td>消费者真正能观察到数据</td>
+</tr>
+<tr>
+<td><code>T_recovery</code></td>
+<td>丢包、重放、超时、重路由</td>
+</tr>
+<tr>
+<td><code>T_hidden_overlap</code></td>
+<td>被计算或其他 chunk 隐藏的部分</td>
+</tr>
+</tbody></table>
+<p>这不是精确的排队模型，而是<strong>排查顺序</strong>：对一次通信逐段打时间戳，producer event → WQE post 对应 launch&#x2F;progress，post → first packet&#x2F;DMA 对应 source&#x2F;NIC，first → last byte 对应 queue+wire，last byte → ready signal 对应 placement&#x2F;completion，ready → consumer start 对应 scheduling&#x2F;ordering。</p>
+<p>两个常见误判值得单独记下：</p>
+<ul>
+<li><strong>空载 ping 很短，不能证明高负载时短</strong>：<code>T_queue</code> 与 <code>T_recovery</code> 只在压力下出现；</li>
+<li><strong>平均完成时间短，不代表 step 快</strong>：AllReduce、MoE dispatch、pipeline stage 都含同步依赖，只要下一阶段必须等 8 个 rank，step 就由最慢 rank 决定。慢点可能来自一次 hash collision、一个热点 expert、一次重传、CPU progress gap 或目标 HBM 争用。</li>
+</ul>
+<p>所以要区分平均 &#x2F; P99 &#x2F; P999、最大 rank 时间与 barrier wait。诊断顺序是先在 per-rank timeline 找第一个偏离者，再沿它的 producer、path、queue、retry、completion 查因果，同时看其他 rank 的 idle &#x2F; barrier gap。<strong>优化平均值但不缩短最大依赖，不会改善性能。</strong></p>
+<h2 id="什么才叫可消费"><a href="#什么才叫可消费" class="headerlink" title="什么才叫可消费"></a>什么才叫可消费</h2><p>假设 GPU A 在 HBM 里产生了一个 <code>32 KiB</code> chunk，GPU B 的下一个 tile 依赖它。把 payload、控制信息、完成通知分开看：payload 负责搬 bytes，控制路径负责序号、credit、ACK、counter、fence 或 error，completion 负责发布就绪。三类角色不必然是三条独立物理路径 —— 控制信息可能与 payload 一起走，completion 也可能 piggyback 在控制消息上 —— 但任何一类必要工作停住，B 都可能表现为算力没跑满：kernel 未启动、polling 或 pipeline bubble。</p>
+<p>五类证据各自要检查什么：</p>
+<table>
+<thead>
+<tr>
+<th>证据</th>
+<th>需要成立的条件</th>
+<th>容易混淆的地方</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Delivery</td>
+<td>message&#x2F;chunk identity、sequence&#x2F;offset&#x2F;length、integrity、gap&#x2F;duplicate 处理</td>
+<td>到达接收端 ≠ 已写入目标 buffer ≠ consumer 已可读；观察点要先由协议定义</td>
+</tr>
+<tr>
+<td>Placement</td>
+<td>正确的 address&#x2F;offset&#x2F;generation、地址翻译与保护、range&#x2F;length、fragment coverage &#x2F; hole tracking、buffer ownership</td>
+<td>DMA 写入一个地址 ≠ 整个 logical chunk 已完整放置；乱序 direct placement 允许乱序写入，但不允许错误位置或错误 generation</td>
+</tr>
+<tr>
+<td>Completion</td>
+<td>分层判定：sender source buffer 可复用 &#x2F; transport delivery 义务结束 &#x2F; endpoint DMA 义务结束 &#x2F; runtime ready signal 已发布 &#x2F; consumer 已 acquire</td>
+<td>每个 CQE、ACK、counter、event 都要问「覆盖哪一层」；还要区分 definite success、definite rejection、unknown failure。超时只是本地等待超限，不自动证明远端没执行</td>
+</tr>
+<tr>
+<td>Visibility</td>
+<td>consumer 在所需 memory scope 下能观察到 payload，需要匹配的 release&#x2F;acquire、fence、event&#x2F;stream dependency</td>
+<td>DMA write ≠ kernel-visible write；看到 flag ≠ payload visible，除非 flag 的发布带适用 ordering 且 consumer 以匹配的 acquire 读取</td>
+</tr>
+<tr>
+<td>Ordering</td>
+<td>payload writes → publish signal → phase n+1；producer ready → transfer launch → completion → consumer launch</td>
+<td>要分别检查 arrival &#x2F; placement &#x2F; completion &#x2F; visibility &#x2F; execution 五种顺序；协议可能只保证一部分，其余由 runtime、memory model 或 kernel 补齐</td>
+</tr>
+</tbody></table>
+<p><img src="/Blogs/images/posts/communication-stack/fig-05.png" alt="五类证据与横向安全条件" loading="lazy"></p>
+<p>还有两个横向条件不属于任何单一层：</p>
+<ul>
+<li><strong>Buffer ownership &#x2F; lifetime</strong>：即使五类证据都满足，A 过早复用 source buffer，或 B 的 target slot 已被下一轮覆盖，B 仍不能安全消费；</li>
+<li><strong>stale signal</strong>：buffer 复用后，上一轮迟到的 completion、flag 或 counter 不能被解释成当前 generation 的 ready，发布条件必须带可验证的 generation &#x2F; epoch &#x2F; phase 或等价保护。</li>
+</ul>
+<p>这五类证据可以由同一个 counter、fence 或 completion record 一次性发布，也可以由多个层次分别维护。</p>
+<h2 id="数据跨过哪些边界"><a href="#数据跨过哪些边界" class="headerlink" title="数据跨过哪些边界"></a>数据跨过哪些边界</h2><h3 id="节点内的三条路径"><a href="#节点内的三条路径" class="headerlink" title="节点内的三条路径"></a>节点内的三条路径</h3><table>
+<thead>
+<tr>
+<th>路径</th>
+<th>链路</th>
+<th>特点</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>专用 GPU fabric</td>
+<td><code>HBM_A → local fabric / NVLink → HBM_B</code></td>
+<td>最短路径，fabric 仲裁、endpoint queue、credit、目标 HBM write 与 signal 对上层透明</td>
+</tr>
+<tr>
+<td>PCIe P2P</td>
+<td><code>HBM_A → I/O endpoint → PCIe switch / root complex → I/O endpoint → HBM_B</code></td>
+<td>需要 map&#x2F;register peer memory、build DMA descriptor、submit、poll event&#x2F;fence；不是 RDMA，不经过 RNIC</td>
+</tr>
+<tr>
+<td>host staging fallback</td>
+<td><code>HBM_A → source host buffer → RNIC → dest host buffer → HBM_B</code></td>
+<td>同一批 payload 被 memory system 服务至少三次，每段都有独立 queue、completion 与 buffer lifetime</td>
+</tr>
+</tbody></table>
+<p>第三条最容易被忽略：runtime 在 peer access、IOMMU 映射或内存注册不支持时自动退回 staging，上层通常只看见 collective&#x2F;P2P 变慢。现象是 host memory traffic 与 GPU copy engine 活跃、NIC 仍接近原速、timeline 出现 <code>HBM→host</code> 与 <code>host→HBM</code> 两段。</p>
+<p>判断拓扑时至少问五个问题：哪些 GPU&#x2F;NIC&#x2F;CPU socket&#x2F;PCIe switch 构成同一个高带宽低延迟域、域内是否均匀；正反向路径的 hop&#x2F;带宽&#x2F;延迟&#x2F;拥塞是否对称；每个 NIC 连到哪个 PCIe switch &#x2F; root complex &#x2F; NUMA domain、与哪些 GPU 有直接 peer-DMA 路径；哪些 link &#x2F; uplink &#x2F; fabric edge 存在 oversubscription；离开这个域后 addressability、ownership、completion、ordering、visibility 与 failure boundary 发生什么变化。<strong>仅凭一张厂商拓扑图无法预测真实通信时间</strong>，必须把 topology、rank mapping、实际 route、GPU-NIC affinity、per-link bytes&#x2F;queue 与 per-rank completion time 对齐。</p>
+<h3 id="节点间：一条-RC-RDMA-WRITE-的事件链"><a href="#节点间：一条-RC-RDMA-WRITE-的事件链" class="headerlink" title="节点间：一条 RC RDMA WRITE 的事件链"></a>节点间：一条 RC RDMA WRITE 的事件链</h3><p><img src="/Blogs/images/posts/communication-stack/fig-06.png" alt="一条 RC RDMA WRITE 的端到端事件链" loading="lazy"></p>
+<p>支持 GPUDirect RDMA 时，payload 路径是 <code>HBM_A → 本地 GPU-RNIC I/O link → RNIC DMA/packet engine → transport → switch fabric → 远端 RNIC → 远端 GPU-RNIC link → HBM_B</code>。以发送方为主视角，一次 RC RDMA WRITE 可以拆成：</p>
+<ul>
+<li><strong>setup</strong>：register MR &#x2F; establish QP（通常可摊销）；</li>
+<li><strong>post</strong>：write doorbell，RNIC 取 WQE；</li>
+<li><strong>validate</strong>：local lkey&#x2F;source buffer、remote address&#x2F;rkey&#x2F;权限；</li>
+<li><strong>source DMA</strong>：GPU&#x2F;host memory → RNIC；</li>
+<li><strong>packetize and schedule</strong>：分段、加 transport header、path&#x2F;CC&#x2F;pacing&#x2F;queue；</li>
+<li><strong>fabric forwarding</strong>：RNIC → switch fabric → 远端 RNIC；</li>
+<li><strong>remote placement</strong>：校验 packet 与 rkey，必要时 reorder，DMA-write 到远端 GPU&#x2F;host memory；</li>
+<li><strong>reliability</strong>：ACK&#x2F;NAK&#x2F;timeout，按需重传；</li>
+<li><strong>retire</strong>：释放 outstanding&#x2F;replay state，产生 sender-side CQE；</li>
+<li><strong>optional publication</strong>：WRITE_WITH_IMM &#x2F; remote flag &#x2F; counter → consumer-side ordering &#x2F; acquire → consume。</li>
+</ul>
+<p>注意最后两步：CQE 是<strong>发送方</strong>的完成证据，publication 与 acquire 才是 B 的消费资格，中间不能画等号。</p>
+<h3 id="拓扑形态与路径选择"><a href="#拓扑形态与路径选择" class="headerlink" title="拓扑形态与路径选择"></a>拓扑形态与路径选择</h3><ul>
+<li><strong>Clos &#x2F; Fat Tree</strong>：路径多，ECMP 通常按 flow 选一条路。<code>path diversity</code>（拓扑上有多少条等价路径）不推出 <code>path selection</code>（如何映射一个 flow）与 <code>capacity balance</code>（给定 traffic matrix 后每个 cut&#x2F;uplink&#x2F;queue 是否有足够服务率）自动成立。两个长流 hash 碰撞到同一 spine 时会共享 uplink 与队列，另一条 spine 空闲也不会自动分担；增加 QP&#x2F;subflow&#x2F;channel 只有在确实映射成独立网络 flow 时才增加 hash 样本，且仍不保证均匀。</li>
+<li><strong>Torus &#x2F; Mesh</strong>：TPU v4 用 3D mesh 连接相邻芯片，可配置成 3D torus；<code>4×4×8</code>、<code>8×8×16</code>、<code>12×12×24</code> 这类 <code>2A=B=C</code> 或 <code>2A=2B=C</code> 的切片有针对 all-to-all 优化的 twisted torus 变体，一个 pod 由 4096 颗芯片组成。</li>
+<li><strong>Rail-optimized</strong>：在多 rail 物理拓扑之上用 endpoint placement、rank mapping 与 traffic policy 优化路径。规则 collective 尽量让同 local rank 使用匹配的 GPU-NIC-rail；动态 P2P &#x2F; EP token 则允许 PXN、本地转发、跨 rail 或备用路径。评估不能只看总端口带宽，还要看 rail utilization、GPU-NIC traffic、cross-rail&#x2F;PXN bytes、rank mapping 与 failure fallback。</li>
+<li><strong>ScaleUp vs ScaleOut</strong>：节点内专用 fabric 或 PCIe P2P 的 RTT 短、拓扑固定、故障域小，credit&#x2F;FEC&#x2F;link replay 能把瞬时错误限制在局部；一旦离开服务器，RNIC 成为网络入口，地址要注册保护，payload 被分段、排队、路由并在远端重新放置，状态扩展到 QP、transport、交换机队列与 runtime，RTT&#x2F;BDP、路径数量、拥塞、丢包、端点重启与恢复状态全部进入设计。真正的判据是：<strong>这个边界在哪里完成 ownership transfer，谁能证明 <code>x[i]</code> 已经可以被 B 消费。</strong></li>
+</ul>
+<p><img src="/Blogs/images/posts/communication-stack/fig-07.png" alt="每跨一个边界都要重新确认的证据链" loading="lazy"></p>
+<p>每跨一个边界都要重新确认：<code>ownership / address / permission → queue / backpressure → delivery / placement → completion / publication → visibility / acquire → error / recovery scope</code>。物理路径决定哪些资源会共享，拓扑与映射决定等待在哪里形成，协议边界决定哪些证据足以宣称「已到达」。</p>
+<h2 id="状态与控制由谁维护"><a href="#状态与控制由谁维护" class="headerlink" title="状态与控制由谁维护"></a>状态与控制由谁维护</h2><h3 id="两种边界契约"><a href="#两种边界契约" class="headerlink" title="两种边界契约"></a>两种边界契约</h3><p><strong>Memory &#x2F; Transaction</strong> 让调用者围绕地址或 tile 发起 load&#x2F;store&#x2F;atomic&#x2F;fence 或 copy，把地址翻译、请求排队、copy progress 与 fence 状态隐藏在 XPU、memory system 或 fabric endpoint 里；<strong>RDMA Message &#x2F; Verbs</strong> 要求调用者提交 SEND&#x2F;RECV&#x2F;WRITE&#x2F;READ&#x2F;atomic，提供已注册内存、lkey&#x2F;rkey、QP&#x2F;RQ 与 remote address，由 RNIC 维护 WQE、DMA、分段、ACK&#x2F;retry、replay&#x2F;reorder 与 CQ。</p>
+<p>前者更容易嵌入 kernel dataflow，但可能占用 request queue、translation、copy engine 与同步状态；后者适合 bulk transfer、direct placement 与 routed fabric，但要付出 MR&#x2F;QP&#x2F;CQ 与 transport 控制状态。真正要比较的是从 producer ready 到 consumer start 的<strong>完整路径</strong>，以及每一层 completion &#x2F; publication &#x2F; acquire 提供了什么证据。</p>
+<p>常见的责任分布：link&#x2F;transport 观察 gap、duplicate 并触发 retry；endpoint&#x2F;DMA 维护 address、offset 与 buffer ownership；device&#x2F;NIC&#x2F;runtime 发布对应层次的 CQE、counter 或 signal；memory system 提供可见性与顺序机制；protocol&#x2F;runtime&#x2F;kernel 维护 sequence、phase 与 dependency。实际系统跨层协作，不存在固定单层 owner。</p>
+<h3 id="五种设计的状态归属"><a href="#五种设计的状态归属" class="headerlink" title="五种设计的状态归属"></a>五种设计的状态归属</h3><p><img src="/Blogs/images/posts/communication-stack/fig-08.png" alt="五种传输设计的状态归属对比" loading="lazy"></p>
+<table>
+<thead>
+<tr>
+<th>设计</th>
+<th>状态放在哪</th>
+<th>核心取舍</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>RC</td>
+<td>QP&#x2F;RNIC：address+protection、PSN+ordering、ACK&#x2F;retry+replay、SQ&#x2F;RQ&#x2F;CQ progress</td>
+<td>verbs 语义与生态成熟；状态与 QP 紧耦合，路径切换、选择性恢复与大规模状态扩展不易独立演进</td>
+</tr>
+<tr>
+<td>MRC</td>
+<td>endpoint&#x2F;path：packet multipath + direct placement、SACK&#x2F;selective retry、ECN + path health</td>
+<td>把部分 link&#x2F;path&#x2F;switch failure 留在 transport，用更细的 replay&#x2F;reorder&#x2F;health state 换故障韧性与路径利用率；completion 仍要接回 runtime</td>
+</tr>
+<tr>
+<td>Falcon</td>
+<td>硬件辅助 transport：细粒度 RTT + delay-based CC、per-flow hardware shaping、快速重传、multipath LB、可编程 engine + ULP mapping</td>
+<td>缩短拥塞&#x2F;丢包反应回路、降低 host 对高消息率的负担；host 仍管 buffer lifetime、publication&#x2F;visibility、端点重置与 communicator recovery</td>
+</tr>
+<tr>
+<td>UCCL</td>
+<td>software-only transport：CPU engine 负责 TX&#x2F;RX、pacing、CC、path&#x2F;LB、timeout、软件重传、跨 QP chunk ordering</td>
+<td>解耦 data&#x2F;control path，UC&#x2F;RC 仍由 RNIC 分段重组 + GPUDirect DMA，裸 UD 由 CPU 切分跟踪、GPU reduction kernel 协助 reorder；代价是 CPU 控制开销</td>
+</tr>
+<tr>
+<td>UET</td>
+<td>wire-level specification：端点 multipath、ACK&#x2F;SACK&#x2F;retry、CC 行为</td>
+<td>规定互操作的 wire contract，但 replay buffer、timer、reorder、progress engine 与 recovery state 由实现决定，不是固定 NIC 或 runtime</td>
+</tr>
+</tbody></table>
+<p>用同一个「丢包 &#x2F; 路径退化」事件就能看出差异：RC 让 RNIC&#x2F;QP 闭环，MRC 用 path health + SACK 做选择性恢复，Falcon 用硬件快速回路，UCCL 由 CPU 以 chunk 粒度观察并软件恢复，UET 只固定 wire 行为、owner 取决于实现。若恢复无法继续，系统必须发布<strong>带范围与终态</strong>的错误，让 runtime 选择重建、切换或重启。</p>
+<p>一条总规律：<strong>state down</strong>（更靠近硬件）带来更快反应、更低 CPU 负担，但硬件&#x2F;状态耦合更强；<strong>state up</strong>（更靠近软件）带来可编程性与易迭代，但 CPU 与尾延迟成本更高。没有脱离 workload、拓扑与故障模型的绝对赢家。</p>
+<h2 id="Workload-如何把流量变成等待"><a href="#Workload-如何把流量变成等待" class="headerlink" title="Workload 如何把流量变成等待"></a>Workload 如何把流量变成等待</h2><p>workload 是 <strong>traffic shape 与 wait-for graph 的生成器</strong>：它决定参与者集合、对象粒度、fan-in&#x2F;fan-out、依赖频率、能否分块或预取、何种 completion 才能解除下一条依赖，以及局部排队会不会传播成全局 stall。即使移动相同 bytes，AllReduce 形成所有 rank 必须等待的 reduction edge，pipeline activation 是一条强时序 P2P edge，KV miss 是带 identity 与 lifetime 的跨 tier object fetch，MoE dispatch&#x2F;combine 同时引入动态 routing、metadata、incast 与计算偏斜。</p>
+<p>分析顺序：<code>dependency → object/operation → traffic and state → progress/completion → wait-for graph 暴露的 critical path</code>。</p>
+<h3 id="Collective：reduction-放在哪里执行"><a href="#Collective：reduction-放在哪里执行" class="headerlink" title="Collective：reduction 放在哪里执行"></a>Collective：reduction 放在哪里执行</h3><p><img src="/Blogs/images/posts/communication-stack/fig-09.png" alt="Ring AllReduce 与 reduction 下沉" loading="lazy"></p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">Ring AllReduce per-rank traffic ≥ 2 × (p − 1) / p × message_size</span><br></pre></td></tr></table></figure>
+
+<p>普通 ring 把 chunk 沿端点逐跳传递，每一跳由 GPU 读入、reduce、再发出。固定、可结合、shape 规则的 AllReduce 更适合把 reduction 下沉到 NIC、DPU、switch 或 shared-memory fabric（如 switch&#x2F;fabric reduction 与 NVSwitch 上的 collective 机制）。观测要同时看 network bytes、GPU HBM traffic、communication-kernel SM time、tree setup、reduce-engine occupancy 与 fallback&#x2F;error count —— <strong>wire bytes 下降但 GPU 等待未降，瓶颈可能在 tree setup、completion 或结果分发，而不是 reduction 算力</strong>。</p>
+<h3 id="P2P-搬的是有生命周期的对象"><a href="#P2P-搬的是有生命周期的对象" class="headerlink" title="P2P 搬的是有生命周期的对象"></a>P2P 搬的是有生命周期的对象</h3><figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">object = payload + shape/layout + object/request id</span><br><span class="line">       + source/destination placement + ownership/lifetime</span><br><span class="line">       + completion/error state</span><br></pre></td></tr></table></figure>
+
+<p><code>send(ptr, bytes)</code> 只描述 payload 范围，没有回答接收端把它放到哪个请求、哪个 layer、哪个 token range，也没回答 sender 何时复用 buffer、receiver 超时后能否重试。PP activation 通常在一个 microbatch 后失效，KV 可能跨多个 decode step 复用，权重更新还要求版本与 ownership 一致 —— <strong>对象语义必须先于传输参数确定</strong>。</p>
+<p>围绕 KV 的几个系统正好展示分层：Mooncake 的 Transfer Engine 是数据移动层（按拓扑与可用后端选 RDMA&#x2F;TCP&#x2F;NVLink、提交批量&#x2F;分片传输、报告任务完成），Store 是之上的分布式对象缓存与生命周期层（key 到对象&#x2F;分片&#x2F;副本位置的映射、容量与 placement、复制、pin、淘汰、可见性）；TE 的传输完成<strong>不必然等于</strong> Store 中对象已提交可读。HiCache 进一步说明 <code>key / request / layer / token range / dtype / layout / version</code> 这类 metadata 决定 bytes 能否被安全复用，transfer 部分失败时不能提前发布 ready。DualPath 针对 PD 分离的入口不平衡，增加 <code>DE-read</code> 让 decode 侧通过自己的 SNIC 读 KV，把 PE-SNIC 与 DE-SNIC 聚合成可调度的存储带宽池；HiSparse 则把完整 KV 留在 host pinned memory，decode GPU 只保留固定大小 hot buffer，由 sparse-attention 选 top-k blocks 后按需 swap-in，代价是 top-k decision、host lookup、PCIe&#x2F;C2C transfer 与 LRU&#x2F;slot 管理。</p>
+<h3 id="EP-MoE：all-to-all-只是中间一段"><a href="#EP-MoE：all-to-all-只是中间一段" class="headerlink" title="EP &#x2F; MoE：all-to-all 只是中间一段"></a>EP &#x2F; MoE：all-to-all 只是中间一段</h3><p><img src="/Blogs/images/posts/communication-stack/fig-10.png" alt="一个 MoE token 的七步链路" loading="lazy"></p>
+<p>一个 token 要经历七步，dispatch 只是其中一段：</p>
+<ul>
+<li>router 选 top-k expert；</li>
+<li>count &#x2F; quota 决定每个 destination 的 token 数；</li>
+<li>prefix &#x2F; layout 计算目标 offset；</li>
+<li>pack payload 与 token&#x2F;expert&#x2F;source metadata；</li>
+<li>dispatch 到 expert rank 的 receive buffer；</li>
+<li>grouped GEMM 读取 expert-major layout；</li>
+<li>combine 回源并按 top-k 权重归并。</li>
+</ul>
+<p>只测一个均匀 all-to-all 会漏掉 router&#x2F;count、pack&#x2F;layout、remote completion、GEMM 等待与 combine reduction。诊断应从 per-expert token histogram 开始，再沿 metadata&#x2F;layout、payload、completion 到 GEMM。DeepEP 隐藏的是一整套 dispatch&#x2F;combine 协议（router output + token buffer → count&#x2F;prefix + buffer layout → scale-up&#x2F;scale-out transfer → receive counters&#x2F;notification → expert-ready buffer → combine + source-side reduction），并针对 latency-sensitive inference 与更大 batch 提供不同执行路径。当一个 expert 收到的 token 是平均值数倍时，问题同时在三层出现：最后一跳 incast、目标 rank 的 receive&#x2F;GEMM queue 变长、其他 rank 在 combine&#x2F;barrier 空等 —— <strong>只做 transport CC 保护了队列，却消不掉 expert 计算偏斜</strong>。UltraEP &#x2F; MoonEP 一类方案把热点 expert 复制与 reroute 推进到 layer&#x2F;microbatch 关键路径，代价是权重同步、额外 slot、route plan 与 cache 容量。</p>
+<h3 id="Locality-与-Overlap：只能隐藏依赖允许的那一段"><a href="#Locality-与-Overlap：只能隐藏依赖允许的那一段" class="headerlink" title="Locality 与 Overlap：只能隐藏依赖允许的那一段"></a>Locality 与 Overlap：只能隐藏依赖允许的那一段</h3><figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">exposed communication = communication − safely hidden portion</span><br></pre></td></tr></table></figure>
+
+<p>把 tensor 切成可独立发布的 chunk，producer 在 chunk i ready 后才能发，consumer 必须等 chunk i 完成并满足 ordering 才能算；收益来自把「等待完整 tensor」改成「等待当前需要的 chunk」。第二个前提是<strong>资源可并行</strong>：<code>stream + event</code> 只表达 happens-before，不会自动切 chunk、不会为通信预留 SM，也不会提高 HBM&#x2F;PCIe&#x2F;NVLink 带宽。四种常见失败：event 放在整个 GEMM 末尾导致无法 tile-level overlap；通信 kernel 占满 SM；两者争用 HBM；chunk 太小使 launch&#x2F;signal&#x2F;协议开销超过隐藏收益。</p>
+<p>调度单位可以从 kernel 缩小到 tile（在 GEMM epilogue 或 tile ready 时发送），再到 persistent distributed kernel（把 remote load&#x2F;store、signal&#x2F;wait 与 compute 放进同一 progress loop）。粒度越细，潜在 overlap 越大，固定开销与状态也越多 —— 要比较 chunk serialization time、producer&#x2F;consumer tile 时间、launch&#x2F;signal 成本、BDP 与可用 buffer。</p>
+<ul>
+<li><strong>counted writes</strong>：把数据写入与远端 byte counter 更新绑定，receiver 等 counter 达到 expected bytes 再执行所需 ordering 后消费，省掉独立的 completion 消息与协调 round（但不等于 receiver 无需同步）；sender-side mbarrier 跟踪本地完成与错误报告。</li>
+<li><strong>distributed kernel</strong>：由 host 启动一个或少数几个 GPU-resident persistent kernel，常驻 warp&#x2F;CTA 从 device-visible task queue 取 chunk，执行 produce → remote put&#x2F;get → publish ready，接收方 wait&#x2F;acquire → compute → release。协议必须分别定义 payload、completion 与 lifetime（对称地址或已注册 handle、谁发布 ready counter、receiver 用哪种 acquire&#x2F;fence、buffer 何时进入下一 phase、credit 耗尽谁等待、timeout&#x2F;分区&#x2F;重启&#x2F;unknown result 怎么恢复）。代价是常驻通信 warp 占用 SM、寄存器与 SMEM，并可能与主计算争用带宽。</li>
+<li><strong>端到端融合案例</strong>：一个 MoE 层可以把 EP dispatch &#x2F; remote pull、Linear1 gate&#x2F;up GEMM（FP8 × FP4）、SwiGLU + amax + FP8 重量化、Linear2 GEMM、远端 BF16 combine-buffer 写入与最终 top-k combine 放进同一个进度系统（persistent kernel + symmetric workspace + receive counters&#x2F;arrival masks + wave-and-phase scheduler + TMA&#x2F;TMEM&#x2F;two-CTA MMA）。其依据是：单层里通信总时间小于计算时间，融合后计算仍是主导瓶颈，因而系统能容忍更低的互联带宽。</li>
+</ul>
+<h2 id="哪些开销在-Scaling-下进入-Critical-Path"><a href="#哪些开销在-Scaling-下进入-Critical-Path" class="headerlink" title="哪些开销在 Scaling 下进入 Critical Path"></a>哪些开销在 Scaling 下进入 Critical Path</h2><figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">exposed cost = total cost − safely hidden work − amortized work</span><br><span class="line">critical path = producer dependency → consumer start 的最长必要依赖链</span><br></pre></td></tr></table></figure>
+
+<p>开销分三类：setup &#x2F; restart bootstrap（communicator、QP &#x2F; resource state）、steady state（bytes、RTT&#x2F;BDP、queue、progress、contention）、failure &#x2F; operations（detect、recover、diagnose、restart）。最终衡量的是 <strong>consumer-visible time &#x2F; goodput</strong>。</p>
+<ul>
+<li><strong>MRC 路线</strong>：在一个 QP 内把 packet spray 到多条路径主动负载均衡，避开 per-flow ECMP 的 flow collision；用 multi-plane Clos 以较少交换层构建 100K+ GPU 网络；用静态 SRv6 source routing 直接绕开坏路径而不等动态路由收敛。每个 packet 携带 remote VA、rkey 与 EV（每 QP 约 128–256 个 EV 集合），接收 NIC 按 offset direct placement，发送端用 SACK 只重传缺失部分；拥塞时 packet trimming 保留控制头触发 NACK 快速重传，ECN 暂时避开拥塞 EV，背景 probe 决定坏路径何时恢复。生产案例中，75K GPU 启动实验里通过丢包、重传与 EV 替换逐步淘汰坏路径；一个 50K GPU 案例中 TO transceiver 连续 flap 造成约一分钟、约 25% 吞吐下降，但 job 未 crash、QP 未失败。</li>
+<li><strong>NCCLX &#x2F; CTran</strong>：把 collective library 变成可编程、可扩展的通信层，API 覆盖 host-initiated、带 GPU-resident metadata 的 host API 与 device-initiated API；CTran 提供 NVLink、IB&#x2F;RoCE 与 socket backend，支持 collective、P2P、RMA、zero-copy&#x2F;SM-free 与 fault-tolerant collective。</li>
+<li><strong>100K+ GPU 生产栈</strong>：multi-building RTT 最高约为 intra-rack 的 30 倍；MoE 的 bursty all-to-all 造成瞬时热点；硬件故障从 anomaly 变成 frequent event；初始化、HBM&#x2F;QP footprint、BDP flow control、诊断、profiling 与 scale testing 一起进入生命周期。</li>
+</ul>
+<p><img src="/Blogs/images/posts/communication-stack/fig-11.png" alt="三条路线把状态放在哪里" loading="lazy"></p>
+<p>三种切入点的差别是状态落点：MRC 把路径健康、负载均衡与选择性恢复下沉到 endpoint&#x2F;path；NCCLX 把 API、算法、progress 与资源管理上移到可编程 library &#x2F; host transport；100K+ GPU 的工作把 init、资源、流控、诊断与测试当作同一条生产闭环。规模放大后的几组乘法关系值得记住：<code>rare failure × 100K endpoints → routine recovery</code>、<code>per-rank state × communicators → HBM/QP footprint</code>、<code>RTT heterogeneity × bursty traffic → BDP/queue/tail</code>、<code>cascading timeout × synchronization → 诊断与可观测性</code>、<code>startup/restart → training goodput</code>。</p>
+<h2 id="如果重新划分边界会怎样"><a href="#如果重新划分边界会怎样" class="headerlink" title="如果重新划分边界会怎样"></a>如果重新划分边界会怎样</h2><p>Decode 之所以逼迫重画边界，是因为每轮只生成少量 token，却反复读取权重、访问不断增长的 KV cache，并可能等待跨芯片小消息：prefill 更接近 compute-bound，decode 更接近 memory&#x2F;latency-bound（batch、序列长度、量化与并行策略都会改变这条 roofline）。于是 KV 被分成 <code>G1 HBM（active decode KV）→ G2 DRAM（staging/warm）→ G3 local SSD（node-local warm）→ G3.5 pod tier → G4 shared storage（durable/cold）</code>，指标也从单纯吞吐变成 TTFT、TPOT、tokens&#x2F;s&#x2F;user、KV capacity、fabric tail 与 power。</p>
+<p>一组责任划分：CPU 承担 orchestration &#x2F; control &#x2F; system memory，GPU 承担 tensor compute &#x2F; HBM &#x2F; kernel dataflow，DPU&#x2F;NIC 承担 I&#x2F;O &#x2F; isolation &#x2F; DMA&#x2F;transport offload。四条移动边界的路线各有代价：</p>
+<ul>
+<li><strong>Cerebras</strong>：wafer-scale fabric + local SRAM 减少细粒度片间 movement；WSE-3 约 <code>44 GB</code> SRAM&#x2F;wafer、约 <code>43 PB/s</code> 聚合片上带宽、约 <code>2.4 Tb/s</code> off-wafer I&#x2F;O，但 SRAM 容量与 off-wafer I&#x2F;O 成为更硬的约束。<strong>Groq 式设计</strong>把 ordering&#x2F;progress 决策前移到 compiler&#x2F;static schedule 与 spatial dataflow，代价是动态请求、容量与外部网络仍需运行时处理。</li>
+<li><strong>ICMS &#x2F; CMX</strong>：把 G3.5 的 pod-level shared KV &#x2F; context 放在 decode 依赖之前 —— 预取命中时延迟可由 request-level lead time 隐藏；同步 miss 时 lookup、queue、Ethernet&#x2F;RDMA transfer、flash read 与 promotion 直接进入 TTFT&#x2F;TPOT critical path。集中式池把 metadata、placement 与带宽仲裁放进共享 pool，代价是中心目录、入口带宽与故障切换；分布式缓存把 ownership&#x2F;目录分片，命中路径更短，但要处理 peer transfer、热点偏斜、失效副本、版本&#x2F;generation 与重平衡。</li>
+<li><strong>HBF + PNM + 3D stacking + 低延迟互联</strong>：HBF 把冷权重&#x2F;冷 context 的容量边界外移，代价是页延迟、写寿命与写放大；PNM 把 filter&#x2F;transpose&#x2F;reduce 靠近内存，减少搬运，代价是分片、编程与一致性&#x2F;完成语义；3D stacking 提高带宽密度但带来散热与封装约束；低延迟 fabric 缩短小消息 dispatch&#x2F;completion。</li>
+<li><strong>NetDAM</strong>：把 PNM 与部分 collective&#x2F;data movement 放到网络边缘，memory 直接挂网络侧，用可编程 in-memory ISA 做 vector&#x2F;reduce。它不是透明远端 RAM，而是「网络边缘的可编程数据平面」—— 必须新增 operation identity、capability、ordering、completion、backpressure、重复执行、unknown result、partial failure 与 recovery 的责任账本，MoE 场景还要保存 token、expert、sequence 与归约状态。</li>
+</ul>
+<p><img src="/Blogs/images/posts/communication-stack/fig-12.png" alt="重画边界后的六种代价" loading="lazy"></p>
+<p>对每个新边界，都要重新画 <strong>payload &#x2F; control-metadata &#x2F; completion-publication</strong> 三类逻辑角色、标出 recovery 闭环，再计算 compute、metadata、buffer、staleness、failure 与 thermal cost。减少一种边界，往往只是把成本换成另一种更硬的约束。</p>
+<h2 id="收束"><a href="#收束" class="headerlink" title="收束"></a>收束</h2><p>通信栈的产出不是「把 bytes 送到了」，而是一份 readiness contract：producer 与 consumer 之间的依赖被转成可验证、可推进、可恢复的证据链。无论协议把状态放在 RNIC、endpoint、CPU engine 还是 compiler，判断标准始终是同一组问题 —— 谁观察问题、谁保存状态、谁推进数据、谁控制拥塞、谁发布终态、谁承担面积&#x2F;CPU&#x2F;HBM&#x2F;复杂度与恢复成本。</p>
+<p>落到工程上，最有用的是那套诊断顺序：先看平均 &#x2F; P99 &#x2F; P999 与最大 rank 时间，再在 per-rank timeline 找第一个偏离者，沿 producer、path、queue、retry、completion 查因果，同时看其他 rank 的 idle &#x2F; barrier gap。<strong>优化平均值而不缩短最长依赖，性能不会变好。</strong></p>
+<h2 id="延伸阅读"><a href="#延伸阅读" class="headerlink" title="延伸阅读"></a>延伸阅读</h2><ul>
+<li><a target="_blank" rel="noopener" href="https://docs.nvidia.com/cuda/cuda-programming-guide/">NVIDIA CUDA C++ Programming Guide</a></li>
+<li><a target="_blank" rel="noopener" href="https://developer.nvidia.com/nccl">NVIDIA Collective Communication Library (NCCL)</a></li>
+<li><a target="_blank" rel="noopener" href="https://ultraethernet.org/">Ultra Ethernet Consortium</a></li>
+<li><a target="_blank" rel="noopener" href="https://arxiv.org/abs/2101.03961">Switch Transformers</a></li>
+<li><a target="_blank" rel="noopener" href="https://github.com/kvcache-ai/Mooncake">Mooncake</a></li>
+<li><a target="_blank" rel="noopener" href="https://github.com/deepseek-ai/DeepEP">DeepEP</a></li>
+<li><a target="_blank" rel="noopener" href="https://github.com/deepseek-ai/DeepGEMM">DeepGEMM</a></li>
+<li><a target="_blank" rel="noopener" href="https://docs.cloud.google.com/tpu/docs/system-architecture-tpu-vm">Google Cloud TPU — System Architecture</a></li>
+</ul>
+</div></section><div id="reward-container"><span class="hty-icon-button button-glow" id="reward-button" title="打赏" onclick="var qr = document.getElementById(&quot;qr&quot;); qr.style.display = (qr.style.display === &quot;none&quot;) ? &quot;block&quot; : &quot;none&quot;;"><span class="icon iconify" data-icon="ri:hand-coin-line"></span></span><div id="reward-comment">I'm so cute. Please give me money.</div></div><ul class="post-copyright"><li class="post-copyright-author"><strong>本文作者：</strong>老于真的不老</li><li class="post-copyright-link"><strong>本文链接：</strong><a href="https://carlyuhq.github.io/2026/12/02/AI-%E9%80%9A%E4%BF%A1%E6%A0%88-%E4%BB%8E%E6%95%B0%E6%8D%AE%E5%88%B0%E8%BE%BE-%E5%88%B0%E5%8F%AF%E8%A2%AB%E6%B6%88%E8%B4%B9/" title="AI 通信栈：从「数据到达」到「可被消费」的六个问题">https://carlyuhq.github.io/2026/12/02/AI-%E9%80%9A%E4%BF%A1%E6%A0%88-%E4%BB%8E%E6%95%B0%E6%8D%AE%E5%88%B0%E8%BE%BE-%E5%88%B0%E5%8F%AF%E8%A2%AB%E6%B6%88%E8%B4%B9/</a></li><li class="post-copyright-license"><strong>版权声明：</strong>本博客所有文章除特别声明外，均默认采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh" target="_blank" rel="noopener" title="CC BY-NC-SA 4.0 "><span class="icon iconify" data-icon="ri:creative-commons-line"></span><span class="icon iconify" data-icon="ri:creative-commons-by-line"></span><span class="icon iconify" data-icon="ri:creative-commons-nc-line"></span><span class="icon iconify" data-icon="ri:creative-commons-sa-line"></span></a> 许可协议。</li></ul></article><div class="post-nav"><div class="post-nav-item"></div><div class="post-nav-item"><a class="post-nav-next" href="/Blogs/2026/12/01/%E6%B5%81%E6%B0%B4%E7%BA%BF%E7%BC%96%E6%8E%92-%E4%BB%8E-cp-async-%E5%88%B0-Persistent-GEMM/" rel="next" title="流水线编排：从 cp.async、TMA 到 Persistent GEMM 的延迟隐藏"><span class="post-nav-text">流水线编排：从 cp.async、TMA 到 Persistent GEMM 的延迟隐藏</span><span class="icon iconify" data-icon="ri:arrow-right-s-line"></span></a></div></div></div><div class="hty-card" id="comment"></div></main><footer class="sidebar-translate" id="footer"><div class="copyright"><span>&copy; 2019 – 2026 </span><span class="with-love" id="animate"><span class="icon iconify" data-icon="ri:cloud-line"></span></span><span class="author"> 老于真的不老</span></div><div class="powered"><span>由 <a href="https://hexo.io" target="_blank" rel="noopener">Hexo</a> 驱动 v7.3.0</span><span class="footer-separator">|</span><span>主题 - <a rel="noopener" href="https://github.com/YunYouJun/hexo-theme-yun" target="_blank"><span>Yun</span></a> v1.10.11</span></div></footer></div><a class="hty-icon-button" id="back-to-top" aria-label="back-to-top" href="#"><span class="icon iconify" data-icon="ri:arrow-up-s-line"></span><svg class="progress-circle-container" viewBox="0 0 100 100"><circle class="progress-circle" id="progressCircle" cx="50" cy="50" r="48" fill="none" stroke="#0078E7" stroke-width="2" stroke-linecap="round"></circle></svg></a></body></html>
