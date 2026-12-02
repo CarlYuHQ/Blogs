@@ -24,7 +24,7 @@ document.addEventListener("pjax:success", initScrollReveal);
 <meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/communication-stack/fig-07.png">
 <meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/communication-stack/fig-08.png">
 <meta property="article:published_time" content="2026-12-02T04:00:00.000Z">
-<meta property="article:modified_time" content="2026-12-02T04:02:26.132Z">
+<meta property="article:modified_time" content="2026-12-02T04:29:01.232Z">
 <meta property="article:author" content="老于真的不老">
 <meta property="article:tag" content="GPU">
 <meta property="article:tag" content="内存层次">
@@ -182,7 +182,7 @@ IconifyProviders = {
 <li><strong>stale signal</strong>：buffer 复用后，上一轮迟到的 completion、flag 或 counter 不能被解释成当前 generation 的 ready，发布条件必须带可验证的 generation &#x2F; epoch &#x2F; phase 或等价保护。</li>
 </ul>
 <p>这五类证据可以由同一个 counter、fence 或 completion record 一次性发布，也可以由多个层次分别维护。</p>
-<h2 id="数据跨过哪些边界"><a href="#数据跨过哪些边界" class="headerlink" title="数据跨过哪些边界"></a>数据跨过哪些边界</h2><p><img src="/Blogs/images/posts/communication-stack/fig-01.png" alt="NVL72 compute tray 的 GPU、CPU 与 NVLink 交换拓扑" loading="lazy"></p>
+<h2 id="数据跨过哪些边界"><a href="#数据跨过哪些边界" class="headerlink" title="数据跨过哪些边界"></a>数据跨过哪些边界</h2><p><img src="/Blogs/images/posts/communication-stack/fig-01.png" alt="服务器内 GPU、CPU、PCIe switch 与 NVLink fabric 的拓扑示例" loading="lazy"></p>
 <h3 id="节点内的三条路径"><a href="#节点内的三条路径" class="headerlink" title="节点内的三条路径"></a>节点内的三条路径</h3><table>
 <thead>
 <tr>
