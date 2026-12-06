@@ -6,7 +6,7 @@
   <link href="https://carlyuhq.github.io/Blogs/atom.xml" rel="self"/>
   
   <link href="https://carlyuhq.github.io/Blogs/"/>
-  <updated>2026-12-02T03:51:03.000Z</updated>
+  <updated>2026-12-06T03:15:52.000Z</updated>
   <id>https://carlyuhq.github.io/Blogs/</id>
   
   <author>
@@ -16,6 +16,15 @@
   
   <generator uri="https://hexo.io/">Hexo</generator>
   
+  <entry>
+    <title>LLM 推理系统：从 KV Cache、调度到投机解码</title>
+    <link href="https://carlyuhq.github.io/Blogs/2026/12/06/LLM-%E6%8E%A8%E7%90%86%E7%B3%BB%E7%BB%9F-%E4%BB%8E-KV-Cache-%E5%88%B0%E6%8A%95%E6%9C%BA%E8%A7%A3%E7%A0%81/"/>
+    <id>https://carlyuhq.github.io/Blogs/2026/12/06/LLM-%E6%8E%A8%E7%90%86%E7%B3%BB%E7%BB%9F-%E4%BB%8E-KV-Cache-%E5%88%B0%E6%8A%95%E6%9C%BA%E8%A7%A3%E7%A0%81/</id>
+    <published>2026-12-06T03:30:00.000Z</published>
+    <updated>2026-12-06T03:30:00.000Z</updated>
+    <summary type="html">&lt;p&gt;自回归生成把一次请求切成 compute-bound 的 prefill 与 memory-bound 的 decode。本文从 KV cache 与 decode intensity 出发，穿过 PagedAttention、长上下文稀疏、调度与 PD 分离、并行策略、kernel 层，走到投机解码与框架全景。&lt;/p&gt;</summary>
+    <category term="技术笔记" scheme="https://carlyuhq.github.io/Blogs/categories/%E6%8A%80%E6%9C%AF%E7%AC%94%E8%AE%B0/"/><category term="LLM" scheme="https://carlyuhq.github.io/Blogs/tags/LLM/"/><category term="推理系统" scheme="https://carlyuhq.github.io/Blogs/tags/%E6%8E%A8%E7%90%86%E7%B3%BB%E7%BB%9F/"/><category term="KV Cache" scheme="https://carlyuhq.github.io/Blogs/tags/KV%20Cache/"/><category term="PagedAttention" scheme="https://carlyuhq.github.io/Blogs/tags/PagedAttention/"/><category term="Continuous Batching" scheme="https://carlyuhq.github.io/Blogs/tags/Continuous%20Batching/"/><category term="PD 分离" scheme="https://carlyuhq.github.io/Blogs/tags/PD%20%E5%88%86%E7%A6%BB/"/><category term="并行策略" scheme="https://carlyuhq.github.io/Blogs/tags/%E5%B9%B6%E8%A1%8C%E7%AD%96%E7%95%A5/"/><category term="FlashAttention" scheme="https://carlyuhq.github.io/Blogs/tags/FlashAttention/"/><category term="投机解码" scheme="https://carlyuhq.github.io/Blogs/tags/%E6%8A%95%E6%9C%BA%E8%A7%A3%E7%A0%81/"/><category term="vLLM" scheme="https://carlyuhq.github.io/Blogs/tags/vLLM/"/>
+  </entry>
   <entry>
     <title>AI 通信栈：从「数据到达」到「可被消费」的六个问题</title>
     <link href="https://carlyuhq.github.io/Blogs/2026/12/02/AI-%E9%80%9A%E4%BF%A1%E6%A0%88-%E4%BB%8E%E6%95%B0%E6%8D%AE%E5%88%B0%E8%BE%BE-%E5%88%B0%E5%8F%AF%E8%A2%AB%E6%B6%88%E8%B4%B9/"/>

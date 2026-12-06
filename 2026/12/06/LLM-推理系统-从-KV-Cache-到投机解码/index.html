@@ -1,0 +1,211 @@
+<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="theme-color" content="#0078E7"><meta name="author" content="老于真的不老"><meta name="copyright" content="老于真的不老"><meta name="generator" content="Hexo 7.3.0"><meta name="theme" content="hexo-theme-yun"><title>LLM 推理系统：从 KV Cache、调度到投机解码 | 老于真的不老の随笔</title><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@900&amp;display=swap" media="print" onload="this.media='all'"><link rel="stylesheet" href="https://fastly.jsdelivr.net/npm/star-markdown-css@0.4.1/dist/yun/yun-markdown.min.css"><link rel="stylesheet" href="https://fastly.jsdelivr.net/npm/prism-theme-vars/base.css"><script src="https://fastly.jsdelivr.net/npm/scrollreveal/dist/scrollreveal.min.js" defer></script><script>function initScrollReveal() {
+  [".post-card",".markdown-body img"].forEach((target)=> {
+    ScrollReveal().reveal(target);
+  })
+}
+document.addEventListener("DOMContentLoaded", initScrollReveal);
+document.addEventListener("pjax:success", initScrollReveal);
+</script><link rel="icon" type="image/svg+xml" href="/Blogs/yun.svg"><link rel="mask-icon" href="/Blogs/yun.svg" color="#0078E7"><link rel="preload" href="/Blogs/css/hexo-theme-yun.css" as="style"><link rel="prefetch" href="/Blogs/js/sidebar.js" as="script"><link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin><link rel="preconnect" href="https://fastly.jsdelivr.net/npm/" crossorigin><script id="yun-config">
+    window.Yun = {}
+    window.CONFIG = {"hostname":"carlyuhq.github.io","root":"/Blogs/","title":"云游君的小站","version":"1.10.11","mode":"auto","copycode":true,"page":{"isPost":true},"i18n":{"placeholder":"搜索...","empty":"找不到您查询的内容: ${query}","hits":"找到 ${hits} 条结果","hits_time":"找到 ${hits} 条结果（用时 ${time} 毫秒）"},"anonymous_image":"https://cdn.yunyoujun.cn/img/avatar/none.jpg","say":{"api":"https://el-bot-api.vercel.app/api/words/young"},"fireworks":{"colors":null},"vendors":{"host":"https://fastly.jsdelivr.net/npm/","darken":"https://fastly.jsdelivr.net/npm/darken@1.5.0"}};
+  </script><link rel="stylesheet" href="/Blogs/css/hexo-theme-yun.css"><script src="/Blogs/js/hexo-theme-yun.js" type="module"></script><link rel="alternate" href="/Blogs/atom.xml" title="老于真的不老の随笔" type="application/atom+xml"><meta name="description" content="自回归生成把一次请求切成两种截然不同的计算形态：prefill 让 L 个 prompt token 一起过一遍模型，线性层是 GEMM、attention 是 L×L 的下三角计算；decode 每步只有 1 个新 token，线性层退化成 GEMV，attention 是 1 个 query 对全部历史 K&#x2F;V。前者是 compute-bound，后者是 memory-bound —">
+<meta property="og:type" content="article">
+<meta property="og:title" content="LLM 推理系统：从 KV Cache、调度到投机解码">
+<meta property="og:url" content="https://carlyuhq.github.io/2026/12/06/LLM-%E6%8E%A8%E7%90%86%E7%B3%BB%E7%BB%9F-%E4%BB%8E-KV-Cache-%E5%88%B0%E6%8A%95%E6%9C%BA%E8%A7%A3%E7%A0%81/index.html">
+<meta property="og:site_name" content="老于真的不老の随笔">
+<meta property="og:description" content="自回归生成把一次请求切成两种截然不同的计算形态：prefill 让 L 个 prompt token 一起过一遍模型，线性层是 GEMM、attention 是 L×L 的下三角计算；decode 每步只有 1 个新 token，线性层退化成 GEMV，attention 是 1 个 query 对全部历史 K&#x2F;V。前者是 compute-bound，后者是 memory-bound —">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/llm-serving/fig-01.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/llm-serving/fig-02.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/llm-serving/fig-03.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/llm-serving/fig-04.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/llm-serving/fig-05.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/llm-serving/fig-06.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/llm-serving/fig-07.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/llm-serving/fig-08.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/llm-serving/fig-09.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/llm-serving/fig-10.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/llm-serving/fig-11.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/llm-serving/fig-12.png">
+<meta property="og:image" content="https://carlyuhq.github.io/Blogs/images/posts/llm-serving/fig-13.png">
+<meta property="article:published_time" content="2026-12-06T03:30:00.000Z">
+<meta property="article:modified_time" content="2026-12-06T03:15:11.751Z">
+<meta property="article:author" content="老于真的不老">
+<meta property="article:tag" content="LLM">
+<meta property="article:tag" content="推理系统">
+<meta property="article:tag" content="KV Cache">
+<meta property="article:tag" content="PagedAttention">
+<meta property="article:tag" content="Continuous Batching">
+<meta property="article:tag" content="PD 分离">
+<meta property="article:tag" content="并行策略">
+<meta property="article:tag" content="FlashAttention">
+<meta property="article:tag" content="投机解码">
+<meta property="article:tag" content="vLLM">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://carlyuhq.github.io/Blogs/images/posts/llm-serving/fig-01.png"><script>(function() {
+  if (CONFIG.mode !== 'auto') return
+  const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+  const setting = localStorage.getItem('darken-mode') || 'auto'
+  if (setting === 'dark' || (prefersDark && setting !== 'light'))
+    document.documentElement.classList.toggle('dark', true)
+})()</script></head><body><script src="https://code.iconify.design/2/2.1.1/iconify.min.js"></script><script>// Define global variable
+IconifyProviders = {
+  // Empty prefix: overwrite default API provider configuration
+  '': {
+    // Use custom API first, use Iconify public API as backup
+    resources: [
+        'https://api.iconify.design',
+    ],
+    // Wait for 1 second before switching API hosts
+    rotate: 1000,
+  },
+};</script><script defer src="https://fastly.jsdelivr.net/npm/animejs@latest"></script><script defer src="/Blogs/js/ui/fireworks.js" type="module"></script><canvas class="fireworks"></canvas><div class="container"><a class="sidebar-toggle hty-icon-button" id="menu-btn"><div class="hamburger hamburger--spin" type="button"><span class="hamburger-box"><span class="hamburger-inner"></span></span></div></a><div class="sidebar-toggle sidebar-overlay"></div><aside class="sidebar"><script src="/Blogs/js/sidebar.js" type="module"></script><ul class="sidebar-nav"><li class="sidebar-nav-item sidebar-nav-toc hty-icon-button sidebar-nav-active" data-target="post-toc-wrap" title="文章目录"><span class="icon iconify" data-icon="ri:list-ordered"></span></li><li class="sidebar-nav-item sidebar-nav-overview hty-icon-button" data-target="site-overview-wrap" title="站点概览"><span class="icon iconify" data-icon="ri:passport-line"></span></li></ul><div class="sidebar-panel" id="site-overview-wrap"><div class="site-info fix-top"><a class="site-author-avatar" href="/Blogs/about/" title="老于真的不老"><img width="96" loading="lazy" src="/Blogs/yun.png" alt="老于真的不老"></a><div class="site-author-name"><a href="/Blogs/about/">老于真的不老</a></div><span class="site-name">老于真的不老の随笔</span><sub class="site-subtitle">紫荆花开，岁月如歌</sub><div class="site-description">致我们终将逝去的青春</div></div><nav class="site-state"><a class="site-state-item hty-icon-button icon-home" href="/Blogs/" title="首页"><span class="site-state-item-icon"><span class="icon iconify" data-icon="ri:home-4-line"></span></span></a><div class="site-state-item"><a href="/Blogs/archives/" title="归档"><span class="site-state-item-icon"><span class="icon iconify" data-icon="ri:archive-line"></span></span><span class="site-state-item-count">7</span></a></div><div class="site-state-item"><a href="/Blogs/categories/" title="分类"><span class="site-state-item-icon"><span class="icon iconify" data-icon="ri:folder-2-line"></span></span><span class="site-state-item-count">1</span></a></div><div class="site-state-item"><a href="/Blogs/tags/" title="标签"><span class="site-state-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="site-state-item-count">49</span></a></div><a class="site-state-item hty-icon-button" target="_blank" rel="noopener" href="https://yun.yunyoujun.cn" title="文档"><span class="site-state-item-icon"><span class="icon iconify" data-icon="ri:settings-line"></span></span></a></nav><hr style="margin-bottom:0.5rem"><hr style="margin:0.5rem 1rem"><div class="links"><a class="links-item hty-icon-button" href="/Blogs/links/" title="我的小伙伴们" style="color:dodgerblue"><span class="icon iconify" data-icon="ri:genderless-line"></span></a></div><br><a class="links-item hty-icon-button" id="toggle-mode-btn" href="javascript:;" title="Mode" style="color: #f1cb64"><span class="icon iconify" data-icon="ri:contrast-2-line"></span></a></div><div class="sidebar-panel sidebar-panel-active" id="post-toc-wrap"><div class="post-toc"><div class="post-toc-content"><ol class="toc"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%B8%A4%E9%98%B6%E6%AE%B5%E4%B8%8E%E5%AE%9A%E9%87%8F%E5%88%A4%E6%8D%AE"><span class="toc-number">1.</span> <span class="toc-text">两阶段与定量判据</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BB%A5-KV-cache-%E4%B8%BA%E6%A0%B8%E5%BF%83%E7%9A%84%E7%B3%BB%E7%BB%9F"><span class="toc-number">2.</span> <span class="toc-text">以 KV cache 为核心的系统</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E9%95%BF%E4%B8%8A%E4%B8%8B%E6%96%87%E4%B8%8E%E7%A8%80%E7%96%8F%E6%B3%A8%E6%84%8F%E5%8A%9B"><span class="toc-number">3.</span> <span class="toc-text">长上下文与稀疏注意力</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#Batching-%E4%B8%8E%E8%B0%83%E5%BA%A6"><span class="toc-number">4.</span> <span class="toc-text">Batching 与调度</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#PD-%E5%88%86%E7%A6%BB"><span class="toc-number">5.</span> <span class="toc-text">PD 分离</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%B9%B6%E8%A1%8C%E7%AD%96%E7%95%A5"><span class="toc-number">6.</span> <span class="toc-text">并行策略</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#Kernel-%E5%B1%82"><span class="toc-number">7.</span> <span class="toc-text">Kernel 层</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%8A%95%E6%9C%BA%E8%A7%A3%E7%A0%81"><span class="toc-number">8.</span> <span class="toc-text">投机解码</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%A1%86%E6%9E%B6%E5%85%A8%E6%99%AF%E4%B8%8E%E6%BC%94%E8%BF%9B"><span class="toc-number">9.</span> <span class="toc-text">框架全景与演进</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%94%B6%E6%9D%9F"><span class="toc-number">10.</span> <span class="toc-text">收束</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%BB%B6%E4%BC%B8%E9%98%85%E8%AF%BB"><span class="toc-number">11.</span> <span class="toc-text">延伸阅读</span></a></li></ol></div></div></div></aside><main class="sidebar-translate" id="content"><div id="post"><article class="hty-card post-block" itemscope itemtype="https://schema.org/Article" style="--smc-primary:#0078E7;"><link itemprop="mainEntityOfPage" href="https://carlyuhq.github.io/Blogs/2026/12/06/LLM-%E6%8E%A8%E7%90%86%E7%B3%BB%E7%BB%9F-%E4%BB%8E-KV-Cache-%E5%88%B0%E6%8A%95%E6%9C%BA%E8%A7%A3%E7%A0%81/"><span hidden itemprop="author" itemscope itemtype="https://schema.org/Person"><meta itemprop="name" content="老于真的不老"><meta itemprop="description"></span><span hidden itemprop="publisher" itemscope itemtype="https://schema.org/Organization"><meta itemprop="name" content="老于真的不老の随笔"></span><header class="post-header"><h1 class="post-title" itemprop="name headline">LLM 推理系统：从 KV Cache、调度到投机解码</h1><div class="post-meta"><div class="post-time"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:calendar-line"></span></span> <time title="创建时间：2026-12-06 11:30:00" itemprop="dateCreated datePublished" datetime="2026-12-06T11:30:00+08:00">2026-12-06</time></div><div class="post-classify"><span class="post-category"> <span class="post-meta-item-icon" style="margin-right:3px;"><span class="icon iconify" data-icon="ri:folder-line"></span></span><span itemprop="about" itemscope itemtype="https://schema.org/Thing"><a class="category-item" href="/Blogs/categories/%E6%8A%80%E6%9C%AF%E7%AC%94%E8%AE%B0/" style="--text-color:var(--hty-text-color)" itemprop="url" rel="index"><span itemprop="text">技术笔记</span></a></span></span><span class="post-tag"><span class="post-meta-divider">-</span><a class="tag-item" href="/Blogs/tags/LLM/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">LLM</span></a><a class="tag-item" href="/Blogs/tags/%E6%8E%A8%E7%90%86%E7%B3%BB%E7%BB%9F/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">推理系统</span></a><a class="tag-item" href="/Blogs/tags/KV-Cache/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">KV Cache</span></a><a class="tag-item" href="/Blogs/tags/PagedAttention/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">PagedAttention</span></a><a class="tag-item" href="/Blogs/tags/Continuous-Batching/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">Continuous Batching</span></a><a class="tag-item" href="/Blogs/tags/PD-%E5%88%86%E7%A6%BB/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">PD 分离</span></a><a class="tag-item" href="/Blogs/tags/%E5%B9%B6%E8%A1%8C%E7%AD%96%E7%95%A5/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">并行策略</span></a><a class="tag-item" href="/Blogs/tags/FlashAttention/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">FlashAttention</span></a><a class="tag-item" href="/Blogs/tags/%E6%8A%95%E6%9C%BA%E8%A7%A3%E7%A0%81/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">投机解码</span></a><a class="tag-item" href="/Blogs/tags/vLLM/" style="--text-color:var(--hty-text-color)"><span class="post-meta-item-icon"><span class="icon iconify" data-icon="ri:price-tag-3-line"></span></span><span class="tag-name">vLLM</span></a></span></div></div></header><section class="post-body" itemprop="articleBody"><div class="post-content markdown-body"><p>自回归生成把一次请求切成两种截然不同的计算形态：prefill 让 L 个 prompt token 一起过一遍模型，线性层是 GEMM、attention 是 L×L 的下三角计算；decode 每步只有 1 个新 token，线性层退化成 GEMV，attention 是 1 个 query 对全部历史 K&#x2F;V。前者是 compute-bound，后者是 memory-bound —— 推理系统几乎所有架构分歧都源于这一条。</p>
+<span id="more"></span>
+
+<h2 id="两阶段与定量判据"><a href="#两阶段与定量判据" class="headerlink" title="两阶段与定量判据"></a>两阶段与定量判据</h2><p>Decode 第 t 步的 attention 需要 token <code>1..t</code> 的所有 K、V。KV cache 之所以合法，是因为 causal mask 让第 l 层第 t 个位置的 hidden state 只依赖 <code>1..t</code>；之所以恰好缓存 K 和 V，是因为 token 间交换信息的唯一机制是 attention，K&#x2F;V 是前缀的充分状态；丢弃之后只能重算，因为 <code>K_&#123;l,t&#125;</code> 是 <code>h_&#123;l−1,t&#125;</code> 的线性像。不缓存时生成 N 个 token 需要 O(N²) 次 token-forward，缓存则让每 token 只被完整计算一次，代价是一份随长度线性增长的状态。</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">bytes/token = 2 (K 和 V) × n_layers × n_kv_heads × head_dim × dtype_bytes</span><br><span class="line">FLOPs/token ≈ 2P                      （P 为参数量，MoE 取激活参数量）</span><br><span class="line">decode intensity ≈ 2PB / (2P + B·KV)  （B 个请求同时 decode）</span><br></pre></td></tr></table></figure>
+
+<p>以 Llama-3.3-70B（80 层、GQA 8 KV head、head_dim 128、BF16）为例：<code>2×80×8×128×2B = 320 KB/token</code>，单个 128K 请求约 <code>40 GB</code>，接近 H100 单卡 80GB 的一半。MLA（DeepSeek V3 系）每层缓存 512 维 latent 加 64 维解耦 RoPE key 共 576 元素，FP8 下 576 B，61 层约 <code>34 KB/token</code>，小一个数量级。GQA 已是架构侧压缩（8 KV head 对 64 Q head 压缩 8 倍），MQA → GQA → MLA → DSA 是同一方向的四代演进。</p>
+<p><img src="/Blogs/images/posts/llm-serving/fig-01.png" alt="Arithmetic intensity 与 roofline" loading="lazy"></p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">Intensity = FLOPs / Bytes</span><br><span class="line">decode (batch=1, FP16) ≈ 2P / 2P = 1 FLOP/byte</span><br><span class="line">H100 SXM: BF16 ≈ 990 TFLOPS, HBM3 ≈ 3.35 TB/s, ridge ≈ 295 FLOP/byte</span><br><span class="line">可达性能 ≈ 3.35 TB/s × 1 FLOP/B ≈ 3.35 TFLOPS → 算力利用率约 0.3%</span><br></pre></td></tr></table></figure>
+
+<p>单请求 decode 每步至少读一遍全部权重，延迟下界 <code>= 权重字节数 / 带宽</code>：70B FP16 的 140GB ÷ 3.35 TB&#x2F;s ≈ <code>42 ms</code>，即约 <code>24 token/s</code>，与 kernel 质量无关。突破这个下界只有三条路：压缩权重（量化）、让一次权重读取产出多个 token（投机解码）、更高带宽硬件。Batching 则是把权重读取摊薄到 B 个请求 —— 这也是 <code>decode intensity</code> 公式里 B 的来源。</p>
+<p><img src="/Blogs/images/posts/llm-serving/fig-02.png" alt="Prefill 与 decode 两阶段汇总" loading="lazy"></p>
+<p>Prefill 一次处理 L 个 token，权重读一次做 L 份计算，<code>intensity ≈ L</code>，L 超过几百即越过 ridge point 进入 compute-bound。两阶段瓶颈不同、混合 batch 效率不佳，正是 PD 分离的动机。</p>
+<p>评价体系的要点：</p>
+<ul>
+<li><strong>MFU</strong>（实际有效 FLOPs &#x2F; 峰值 FLOPs）适合 prefill 与训练；<strong>MBU</strong>（单位时间搬运的权重+KV 字节 &#x2F; 峰值带宽）才适合衡量 decode，较好的实现 MBU 在 60–80% 以上。</li>
+<li>指标：TTFT（请求发出到首个 token）、TPOT（<code>(E2E − TTFT)/(输出 token 数 − 1)</code>，均值）、ITL（相邻 token 间隔，分布）、E2E Latency（<code>TTFT + Σ ITL</code>）。TPOT 是均值、ITL 是分布，chunked prefill 或投机解码下 TPOT 不变但 ITL 出现周期性尖刺，用户感知在 ITL P99。</li>
+<li>吞吐必须附带延迟约束才有意义，正确比较是吞吐–延迟曲线或「给定 SLO 下的最大吞吐」；<strong>goodput</strong> 只计满足 SLO 的请求数。成本口径 <code>$/1M output tokens</code>：H100 按 <code>$2/h</code>、单卡 3000 output tokens&#x2F;s 稳态约 <code>$0.19/1M</code>，命中输入定价约为未命中的 1&#x2F;10。</li>
+<li>负载由三要素定义：长度分布、到达过程（closed-loop 自带背压会高估能力，open-loop 才能扫 arriving rate 找 goodput 拐点）、采样与终止方式。benchmark 常见错误是 prefix cache 污染、input&#x2F;output 合并成 total tokens&#x2F;s、只看均值。</li>
+</ul>
+<h2 id="以-KV-cache-为核心的系统"><a href="#以-KV-cache-为核心的系统" class="headerlink" title="以 KV cache 为核心的系统"></a>以 KV cache 为核心的系统</h2><p>早期实现按 <code>max_seq_len</code> 为每个请求预分配连续显存，导致内部碎片（未生成的 token 也占位）与外部碎片。PagedAttention 把虚拟内存分页搬过来：KV 按固定 block 存储（vLLM 默认 16 token&#x2F;block），每请求维护一张 block table 做逻辑块→物理块映射，decode 写满一个 block 再申请下一个，结束后归还全局 block pool。内部碎片至多 1 个 block，外部碎片消除，显存利用率接近 100%。</p>
+<p><img src="/Blogs/images/posts/llm-serving/fig-03.png" alt="PagedAttention 的 block table 与物理块池" loading="lazy"></p>
+<p>代价在 kernel：attention 必须通过 block table 间接寻址，从连续访存变成按块 gather。page size 越小分配粒度越细、prefix 复用越细，越大则 block table 小、间接寻址开销低、利于合并访存与 TMA。部分 kernel 有硬性要求 —— FlashMLA 与 V3.2 indexer cache 要 64，token 级稀疏读取算子要 1，SGLang 因此在同一个 backend 中支持两种 page size。<strong>page size 不是自由参数，而是 kernel 与内存管理之间的接口约定</strong>。</p>
+<p>复用的命中定义是 token 级精确匹配、按 block 粒度进行（块内 16 个 token 全一致才能复用），KV 内容只由前缀序列决定、与采样参数无关。两类索引结构：vLLM 的 block hash 链递归地把块内 token 与前一块 hash 纳入计算（多模态图像、LoRA adapter id 也进 hash），前缀匹配变成逐块查表；SGLang 的 RadixAttention 用基数树，token 序列为边、KV 块为节点，前缀匹配即树上最长路径查找，对多请求共享分层前缀更直接。</p>
+<p><img src="/Blogs/images/posts/llm-serving/fig-04.png" alt="两类前缀索引结构" loading="lazy"></p>
+<p>逐出用 LRU（radix tree 上是 leaf-first LRU，保证被逐出节点无后代依赖），in-flight 块由引用计数保护；system prompt 里的动态内容（时间戳、随机会话 id）会让之后的前缀全部无法命中，所以模板必须把不变部分严格放在可变部分之前。多实例部署还要 cache-aware routing：命中的前提是请求被路由到持有其前缀 KV 的实例。</p>
+<p>容量上把 KV 下沉到更大更慢的层级：</p>
+<table>
+<thead>
+<tr>
+<th>层级</th>
+<th>典型容量</th>
+<th>典型带宽</th>
+<th>相对 HBM</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>HBM3（H100）</td>
+<td>80 GB</td>
+<td>3.35 TB&#x2F;s</td>
+<td>1</td>
+</tr>
+<tr>
+<td>CPU DRAM（PCIe 5.0 x16）</td>
+<td>TB 级</td>
+<td>64 GB&#x2F;s</td>
+<td>2%</td>
+</tr>
+<tr>
+<td>本地 NVMe</td>
+<td>数 TB</td>
+<td>7–14 GB&#x2F;s</td>
+<td>0.3%</td>
+</tr>
+<tr>
+<td>远端存储池（RDMA）</td>
+<td>集群级</td>
+<td>每链路 25–50 GB&#x2F;s</td>
+<td>1%</td>
+</tr>
+</tbody></table>
+<p>换入是否划算取决于「传输时间 <code>L × bytes/token ÷ 层间带宽</code>」与「重算该段前缀的时间」之比：KV 越小传输越划算（MLA 34 KB&#x2F;token 比 GQA 320 KB&#x2F;token 快一个数量级），且按层流水可让第 i 层 KV 传输与第 i−1 层计算重叠。</p>
+<p>MLA 从架构上减小 KV 本身：hidden state 先降维到 512 维 latent <code>c_KV</code>，K&#x2F;V 在需要时由 <code>W_UK</code>、<code>W_UV</code> 恢复；RoPE 单独走 64 维共享 <code>k_R</code>（解耦，避免位置相关旋转阻碍矩阵吸收）。每 token 每层缓存 <code>512 + 64 = 576</code> 元素，FP8 下 576 B，即 34 KB&#x2F;token 的来源。推理有两种数学等价展开：prefill 用 <strong>MHA 模式</strong>恢复完整 K&#x2F;V 以复用成熟 dense kernel；decode 用 <strong>MQA 模式（矩阵吸收）</strong>，把 <code>W_UK</code>&#x2F;<code>W_UV</code> 吸收进 query&#x2F;输出投影，128 个 query head 对同一份 576 维共享「KV」做 MQA，每步只读一份 latent cache。</p>
+<p><img src="/Blogs/images/posts/llm-serving/fig-05.png" alt="MLA 的低秩压缩与解耦 RoPE" loading="lazy"></p>
+<p>收益是 decode 每步 KV 读取量降至 GQA 70B 配置约 1&#x2F;10，<code>intensity</code> 分母同比例减小；代价是吸收模式下等效 head_dim 576&#x2F;512、128 head 的 attention FLOPs 更高，且非标准形状需要 FlashMLA 一类专用 kernel —— 用富余算力换稀缺带宽。</p>
+<h2 id="长上下文与稀疏注意力"><a href="#长上下文与稀疏注意力" class="headerlink" title="长上下文与稀疏注意力"></a>长上下文与稀疏注意力</h2><p>长上下文同时作用于四项成本：prefill 的 attention FLOPs <code>O(L²)</code>、decode 每步带宽 <code>O(L)</code>、显存容量 <code>O(L)</code>、传输成本 <code>O(L)</code>。补上 attention 项后，每层每 token 约 <code>4·L·d_model</code> FLOPs，与线性层项 <code>2P</code> 的交叉点是</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">L* = 2P / (4 · d_model · n_layers)</span><br></pre></td></tr></table></figure>
+
+<p>Llama-3.3-70B 代入得 <code>L* ≈ 53K</code>：超过约 5 万 token，prefill 主要计算量来自 attention，1M token 的 dense prefill 中 attention 项约为线性层项的 20 倍。定量看 decode（70B GQA、单请求 128K）：40 GB KV 每步读一遍，仅此一项消耗 <code>3.35 TB/s</code> 带宽的 12 ms，且 batch 上限压到个位数。MLA 类压缩改善常数、不改变增长阶，改变增长阶需要 sparse attention。</p>
+<p>Prefill 侧的 context parallel 把单条序列切到多卡，用 ring attention 环形传递 K&#x2F;V 块、计算与通信重叠，online softmax 保证分块结果可增量合并；causal mask 下顺序切分会让尾部卡承担几乎全部 K&#x2F;V，标准解法是 zigzag&#x2F;条带交错划分。Decode 侧的 DCP 则把 KV 分片到 N 卡、query 广播、结果按 log-sum-exp 校正归并，聚合读取带宽。</p>
+<p>架构演进三步：NSA 用压缩&#x2F;选择&#x2F;滑动窗口三分支门控合并，确立「可训练、硬件对齐的稀疏」；DSA 用「轻量打分 + 精确 top-k」两级，主 attention 复杂度从 <code>O(L·d_latent)</code> 降为与 L 无关的 <code>O(k·d_latent)</code>；V4 hybrid 再叠加 CSA（<code>m=4</code> 压缩后做 DSA 式 top-k）与 HCA（<code>m&#39;=128</code> 极少量 entry 上做稠密 attention），公开口径长上下文计算量约为 V3.2 的 27%、KV cache 约 10%。</p>
+<p><img src="/Blogs/images/posts/llm-serving/fig-06.png" alt="DSA 的 lightning indexer 与 top-k 选择" loading="lazy"></p>
+<p>DSA 的 lightning indexer 每 token 一个 128 维 FP8 key、64 个 indexer head 共享（MQA 式），仅 132 字节约为 MLA latent 的 1&#x2F;4；打分仍是 <code>O(L)</code> 但每 token 计算量比主 attention 低两个数量级。系统侧的连锁影响穿透每一层：双 cache 管理、page size 并存、decode 带宽与 L 解耦、offload 从全量换入变为按 index 取回（相邻 step 的 top-k 重叠度决定预取难度）。</p>
+<h2 id="Batching-与调度"><a href="#Batching-与调度" class="headerlink" title="Batching 与调度"></a>Batching 与调度</h2><p>Static batching 的问题来自输出长度方差（先完成的请求空等最长者，有效 B 随时间衰减）与到达时间错位（新请求要等整批结束）。Orca 提出 iteration-level scheduling，把调度粒度从「一批请求」降到「一次 forward step」：每步结束立即让完成请求退出、waiting 请求补位，B 持续维持在预算上限附近。</p>
+<p><img src="/Blogs/images/posts/llm-serving/fig-07.png" alt="Static 与 continuous batching 的时序对照" loading="lazy"></p>
+<p>Selective batching 处理批内长度不齐，而 continuous batching 让同一个 step 里同时存在新请求的 prefill token（数百到数十万）与在跑请求每请求 1 个的 decode token。混入一个长 prefill 会把 step 从几十毫秒拉到数百毫秒，期间所有 decode 停顿产生 ITL 尖刺；偏向 prefill 则 decode 停顿频繁，偏向 decode 则 TTFT 恶化 —— 单一资源池上的内生冲突。</p>
+<p>Chunked prefill 把 prefill 沿序列切成固定 chunk，每步按 <code>max_num_batched_tokens</code> 组装：先纳入全部 decode token，剩余预算填 prefill chunk。step 计算量被预算封顶，ITL 平稳；decode-only step 带宽受限、填入 prefill 恰好利用空闲算力；代价是单个 prefill 摊到多个 step，TTFT 上升。<strong>预算大小就是 TTFT 与 ITL 的直接权衡，无法同时最优。</strong></p>
+<p>Scheduler 维护 <code>waiting</code> 与 <code>running</code> 两个集合，每步决策继续 running、在预算与 block 余量允许时 admission、不足时抢占。抢占两条路：recompute（丢弃 KV 回 waiting，短上下文划算，vLLM v1 采用）与 swap（换出到 CPU 内存，长上下文更划算，重算 <code>O(L²)</code> vs 传输 <code>O(L)</code>），取舍与 offload 同构。多租户下还要公平与优先级，执行层需与 CUDA graph 的形状桶对齐。</p>
+<h2 id="PD-分离"><a href="#PD-分离" class="headerlink" title="PD 分离"></a>PD 分离</h2><p>单池内干扰无法消除：chunked prefill 只是把 TTFT&#x2F;ITL 冲突变成一个可调参数。把 prefill 与 decode 放到两个独立资源池后，两阶段各自取最优。</p>
+<p><img src="/Blogs/images/posts/llm-serving/fig-08.png" alt="PD 分离的动机与两池配置对照" loading="lazy"></p>
+<table>
+<thead>
+<tr>
+<th>维度</th>
+<th>Prefill 池</th>
+<th>Decode 池</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>瓶颈资源</td>
+<td>Tensor core 算力</td>
+<td>HBM 带宽与容量</td>
+</tr>
+<tr>
+<td>batch 策略</td>
+<td>无需攒 batch</td>
+<td>尽可能大的 batch</td>
+</tr>
+<tr>
+<td>并行配置</td>
+<td>较小 TP，长上下文配 CP</td>
+<td>大规模 EP&#x2F;TP 扩大 KV 池与聚合带宽</td>
+</tr>
+<tr>
+<td>硬件选型</td>
+<td>算力型 GPU</td>
+<td>带宽&#x2F;显存型，甚至不同代际</td>
+</tr>
+</tbody></table>
+<p>代价集中在 KV 传输：<code>传输量 = L × bytes/token</code>。以 400 Gbps InfiniBand ≈ 50 GB&#x2F;s、128K 上下文为例，70B GQA 的 40 GB ≈ <code>0.8 s</code> 基本不可行，MLA 的 4.4 GB ≈ <code>90 ms</code> 可接受 —— <strong>架构压缩同时决定了 PD 分离的可行域</strong>。实际系统靠逐层流水（第 i 层算完即传该层 KV，与 i+1 层计算重叠）与 RDMA 单边非阻塞传输把延迟藏起来。NIXL 一类传输层在初始化时注册全部 KV block 的内存描述符、经元数据服务分发，此后跨节点寻址只需 block id；两池并行配置不同时还要布局重排，因此强调非连续、多目标散射写入，同一套接口也覆盖 PD 传输与 KV offload。</p>
+<p>配比 xPyD 由负载决定：prefill 池需求 ∝ 到达率 × 平均未命中输入长度（按 <code>(1−h)</code> 折减），decode 池需求 ∝ 并发会话数 × 输出长度与目标 TPOT；agent&#x2F;长文档类 P 池比例大，闲聊类相反，生产系统要求角色可动态转换。短请求用 conditional disaggregation 本地执行；Mooncake 形态把 PD 分离、prefix cache、多级存储合并为以分布式 KV cache 池为中心的一套数据通路。适用边界很清楚：双 SLO 的 interactive、输入较长、有跨实例 KV 基础设施才值得；offline 吞吐型、输入极短、无高速互联都不值得。</p>
+<h2 id="并行策略"><a href="#并行策略" class="headerlink" title="并行策略"></a>并行策略</h2><p>四种并行各绑定一种通信模式，代价由拓扑决定：TP 用 all-reduce（每层多次、延迟敏感），PP 用 P2P send&#x2F;recv（段间单向、量小），EP 用 all-to-all（全池互发、拓扑要求最高），CP 与 TP 变体用 all-gather &#x2F; reduce-scatter。H100 世代节点内 NVLink 约 900 GB&#x2F;s 双向，跨节点 RDMA 每卡约 <code>400 Gbps ≈ 50 GB/s</code>，相差约 18 倍；NVL72 把 NVLink 域扩到 72 卡，改变的正是这条分界线。两阶段的消息结构也不同：prefill 消息大、代价在带宽，decode 消息极小、代价在延迟。</p>
+<ul>
+<li><strong>TP</strong>：MLP 按 column&#x2F;row 成对切、attention 按 head 切，每层两次 all-reduce；权重与 KV 按度均分，等效聚合带宽 ×TP，是降低单请求延迟最直接的手段。但 decode 的 all-reduce 是 10 μs 量级延迟主导、每层两次累计成固定开销，且 KV head 数是上限（Llama-70B 的 8 个 KV head 让 TP&gt;8 必须复制；MLA 的共享 latent 更极端），因此必须落在 NVLink 域内。</li>
+<li><strong>PP</strong>：按层切段，P2P 可流水隐藏，提供跨节点容量但不减少每 token 带宽需求。</li>
+<li><strong>EP</strong>：专家整只分布到各卡，每层两次 all-to-all（dispatch FP8、combine BF16），通信量 &#x3D; <code>token 数 × top_k × d_model × dtype</code>。它是唯一把 MoE 稀疏性转成 decode 带宽收益的切法（TP 切 MoE 时每卡仍读全部专家权重的 1&#x2F;TP）。大 EP 的形态是 prefill EP32、decode EP144：每卡只驻留约 2 个路由专家，省出的显存全给 KV；大池子把并发 token 汇聚后按专家分组，让专家 GEMM 从带宽受限移向算力受限 —— batching 逻辑在专家维度的重演。EPLB 用周期性重排、热专家多副本与拓扑感知放置处理路由偏斜。</li>
+<li><strong>CP</strong>：切单条序列。prefill 侧每卡每层通信量约 <code>(N−1)/N × L × kv_bytes/token</code> 随 L 线性增长，而计算随 L 二次增长，序列越长通信越容易藏进计算，是少数适合跨节点的高通信并行；decode 侧 DCP 与 sparse attention 的减量方案可叠加。</li>
+</ul>
+<p><img src="/Blogs/images/posts/llm-serving/fig-09.png" alt="Attention DP + MoE EP 的大规模部署形态" loading="lazy"></p>
+<p>大 EP 部署的标准形态是 <strong>Attention DP + MoE EP</strong>：每张卡各自维护独立请求 batch、KV 完全本地无复制无通信，只在进入 MoE 层时全池 all-to-all；相对给 attention 配大 TP，省去每层两次 all-reduce，也消解了 MLA 共享 latent 被复制的问题。组合与选型由模型结构（dense&#x2F;MoE、KV head 数）、负载与 SLO、互联拓扑三者决定，可行组合通常只剩一两种。</p>
+<h2 id="Kernel-层"><a href="#Kernel-层" class="headerlink" title="Kernel 层"></a>Kernel 层</h2><p>GPU 执行模型的术语：寄存器 → shared memory（H100 每 SM 228 KB，与 L1 共享）→ L2 → HBM；Hopper 的 TMA&#x2F;WGMMA&#x2F;thread block cluster，Blackwell 的 tcgen05&#x2F;TMEM&#x2F;原生 FP4。高性能 kernel 的标准结构是 <strong>warp specialization</strong>（producer warp 管 TMA、consumer warp 管 MMA、epilogue warp 管写回量化，用 SMEM mbarrier 同步）与 <strong>persistent kernel</strong>（grid 固定为 SM 数，block 常驻从任务队列取 tile，消除 wave quantization）。</p>
+<p>FlashAttention 的两个构件：online softmax 分块增量维护 running max <code>m</code> 与归一化项 <code>l</code>，用指数因子校正已累积输出后与新块贡献合并，结果与整行 softmax 精确一致；tiling 让 Q 块驻留片上、K&#x2F;V 块流式载入，S 与 P 从不写回 HBM，访存从 <code>O(L²)</code> 降为 <code>O(L·d)</code>。decode 时沿 Q 切没有并行度，改用 split-KV 沿 KV 长度切、按 log-sum-exp 校正归并 —— 与 DCP 的归并规则完全相同。FlashInfer 补齐 serving 需求（paged KV、ragged batch、prefill&#x2F;decode&#x2F;append 统一接口、JIT 变体、plan&#x2F;run 分离）；FlashMLA 把 128 个 q head 视作 GEMM 的 M 维打包，latent KV 每块只从 HBM 载入一次供全部 head 消费，H800 上 decode 约 3000 GB&#x2F;s、compute-bound 形状约 660 TFLOPS，page size 固定 64。</p>
+<p><img src="/Blogs/images/posts/llm-serving/fig-10.png" alt="Sparse 模式与 DSA 的完整 kernel 链路" loading="lazy"></p>
+<p>Sparse 模式下 FlashMLA 接受 <code>indices(batch, q_len, topk)</code> 从 paged KV gather 选中 token 直接进 SMEM；完整链路由 DeepGEMM indexer scoring（MQA 形状、FP8、paged）→ fused top-k → FlashMLA sparse 三个 kernel 构成，每步 attention 访存从 <code>O(L)</code> 变 <code>O(k)</code>，代价是多两个 kernel 与 indices 物化。</p>
+<p>EP 下每卡每步要为本地若干专家各算一个 GEMM，各专家 token 数 <code>M_i</code> 运行时才定：Grouped GEMM 在一个 persistent kernel 内用 tile 级任务列表调度全部子问题，contiguous 布局（按专家紧密排列、动态形状）适合 prefill，masked 布局（定容槽位、静态形状）与 CUDA graph 兼容、是 decode 路径的关键。DeepGEMM 提供 FP8&#x2F;FP4&#x2F;BF16 GEMM、grouped GEMM、indexer scoring 与 Mega MoE，全部 JIT 特化编译；FP8 用 128 通道块粒度 scale 加两级累加（部分和定期搬到 CUDA core 高精度累加）。DeepEP 的 normal 模式（prefill）走 NVLink 节点内聚合 + RDMA 两级转发求吞吐，low-latency 模式（decode）纯 RDMA 点对点直发、配 hook 让 dispatch&#x2F;combine 发起即返回、计算与通信以 micro-batch 交错。</p>
+<p>一个 decode step 含数百个 kernel，launch 开销在小 batch 下可占两位数百分比：CUDA graph 一次性捕获整步序列、参数与依赖，之后单次 launch 重放；约束是形状与地址静态，引擎按 batch 桶分别捕获、运行时 padding 到最近的桶，KV 地址增长由 paged 布局吸收（graph 固定 block table 指针，表内容每步更新），MoE 的动态形状靠 masked grouped GEMM 纳入图。Graph 消除 launch 开销，但 kernel 边界的强制串行仍在 —— dispatch 完成后 GEMM 才开始，每个边界是一次全局同步。Mega MoE 把整个 MoE 层（dispatch、Linear1、SwiGLU 重量化、Linear2、combine）融成单个 kernel：SymmBuffer 让通信变成计算 kernel 内的一条 NVLink load&#x2F;store 指令，dispatch&#x2F;MMA&#x2F;epilogue 三类 warp 并发、以 tile 粒度衔接，没有「全部 dispatch 完成」这类同步点。分离式（DeepEP，跨节点 RDMA + hook）与融合式（Mega MoE，域内对称内存、tile 级重叠）各有适用域，NVL72 把 72 卡纳入同一对称内存域后，融合式的作用范围显著扩大。</p>
+<h2 id="投机解码"><a href="#投机解码" class="headerlink" title="投机解码"></a>投机解码</h2><p>投机解码利用 decode 的算力冗余：target 对 k 个 token 的一次 forward 权重读取量与 1 个 token 相同（读一遍）、计算量增 k 倍，而 decode 处于带宽受限区、算力利用率不足 1%，所以「并行验证 k 个候选」的时间 ≈「生成 1 个 token」。</p>
+<p><img src="/Blogs/images/posts/llm-serving/fig-11.png" alt="draft–verify 框架与接受判定" loading="lazy"></p>
+<p>它是精确算法：贪心解码逐位置比对 draft 与 target argmax，第一个不一致处改用 target token（每轮至少产出 1 个有效 token，最多 <code>k+1</code>）；随机采样以概率 <code>min(1, p(x)/q(x))</code> 接受，拒绝时从残差分布 <code>norm(max(0, p−q))</code> 重采样并截断，逐位置归纳可得整条序列分布不变。加速比</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">speedup ≈ τ / (1 + c_draft)</span><br><span class="line">τ = 每轮平均产出 token 数（平均接受长度 + 1）</span><br><span class="line">c_draft = 每轮 draft 耗时 / target 单步耗时</span><br></pre></td></tr></table></figure>
+
+<p>两个改进方向由此确定：提高 τ 靠 draft 质量，降低 <code>c_draft</code> 靠 draft 效率。draft 演进主线是与 target 的对齐度：独立小模型（分布对齐差，已淘汰）→ Medusa（多个轻量 head 并行预测，成本极低但不建模候选间依赖）→ EAGLE 系（在 target 特征上自回归，EAGLE-2 动态草稿树、EAGLE-3 多层特征融合，生产使用最广）→ MTP（训练时附加预测模块，结构与 EAGLE draft 同构，与主模型联合训练、权重随 checkpoint 发布，V3 报告第二 token 接受率约 85–90%）。树形验证用祖先 mask 一次 forward 验证整棵树，加宽提高 τ 但 verify token 数按树大小增长。DFlash 用轻量 block diffusion 以 target 多层特征为条件，对「1 个 anchor + 若干 mask」做单次 forward 并行填出 8–16 个候选，消除 draft 侧串行性，公开口径多模型多任务无损加速 6× 以上、相对 EAGLE-3 至 2.5×。</p>
+<p>本质上是用算力换带宽，收益前提是 decode 有富余算力：小 batch &#x2F; latency 敏感场景收益最大，batch 增大逼近算力上限后 verify 挤占真实吞吐，生产系统按 batch 与实时接受率动态调整 k 或关闭投机。连锁影响包括每请求每步产出从固定 1 变成 <code>1..k+1</code> 随机量（KV 按 k+1 预留、拒绝位置回滚、token 预算与流式推送适配、ITL 多峰）、draft 与 verify 各需 CUDA graph 桶、大 EP 下 verify 使 all-to-all 流量 ×(k+1)（DeepSeek 生产选 MTP 单步 k&#x3D;1 作折中）。</p>
+<h2 id="框架全景与演进"><a href="#框架全景与演进" class="headerlink" title="框架全景与演进"></a>框架全景与演进</h2><p>vLLM 以 PagedAttention 起家、v1 重写为多进程 EngineCore + 异步调度；SGLang 以 RadixAttention 与 overlap scheduler 见长；TensorRT-LLM 提供 in-flight batching 与 KVBM；Dynamo 是引擎之上的编排层（全局调度、KV 路由、NIXL）。</p>
+<p><img src="/Blogs/images/posts/llm-serving/fig-12.png" alt="按层对照的框架全景" loading="lazy"></p>
+<p><img src="/Blogs/images/posts/llm-serving/fig-13.png" alt="推理系统的演进时间线" loading="lazy"></p>
+<p>四条演进主线：调度粒度细化（请求级 → step 级 → token 预算级）、显存资源化（KV 变成被分页&#x2F;复用&#x2F;分级&#x2F;路由的核心资源）、部署解耦（单实例 → PD 分离 → 多池编排）、模型与系统协同设计（MLA&#x2F;DSA&#x2F;MTP 在训练时为系统目标做架构决策）—— 第四条区分度最大，系统优化的上限越来越多地在训练模型时就被决定。</p>
+<p>新负载方面，RL rollout 是第三类负载：无 SLO 纯吞吐，但有权重热更新（分钟级推送、秒级完成，colocate 或 NCCL&#x2F;RDMA 广播）、partial rollout（长轨迹横跨多个权重版本，需中断、保留 KV、换权重续跑）、数值一致性（推理 kernel 与训练 kernel 的 logprob 差异影响 on-policy 假设）三类 serving 没有的约束；agentic rollout 还带来前缀高度重复与并发剧烈波动。</p>
+<h2 id="收束"><a href="#收束" class="headerlink" title="收束"></a>收束</h2><figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">decode intensity ≈ 2PB / (2P + B·KV)</span><br></pre></td></tr></table></figure>
+
+<p>把 B 维持在上限 → continuous batching 与 scheduler；扩大 B 的可行域 → PagedAttention 与多级存储；压缩 KV 项 → MLA、DSA；分摊分母到多卡 → TP&#x2F;EP，大 EP 把每卡权重读取压到最低；让一次权重读取产出更多 token → 投机解码。所有优化都能落回这一个比值。</p>
+<h2 id="延伸阅读"><a href="#延伸阅读" class="headerlink" title="延伸阅读"></a>延伸阅读</h2><ul>
+<li><a target="_blank" rel="noopener" href="https://github.com/vllm-project/vllm">vLLM</a> · <a target="_blank" rel="noopener" href="https://github.com/sgl-project/sglang">SGLang</a></li>
+<li><a target="_blank" rel="noopener" href="https://github.com/flashinfer-ai/flashinfer">FlashInfer</a> · <a target="_blank" rel="noopener" href="https://github.com/deepseek-ai/FlashMLA">FlashMLA</a></li>
+<li><a target="_blank" rel="noopener" href="https://github.com/deepseek-ai/DeepGEMM">DeepGEMM</a> · <a target="_blank" rel="noopener" href="https://github.com/deepseek-ai/DeepEP">DeepEP</a></li>
+<li><a target="_blank" rel="noopener" href="https://github.com/kvcache-ai/Mooncake">Mooncake</a></li>
+<li><a target="_blank" rel="noopener" href="https://github.com/ai-dynamo/dynamo">NVIDIA Dynamo</a></li>
+<li><a target="_blank" rel="noopener" href="https://arxiv.org/abs/2205.14135">FlashAttention</a> · <a target="_blank" rel="noopener" href="https://www.usenix.org/conference/osdi22/presentation/yu">Orca (OSDI ‘22)</a></li>
+</ul>
+</div></section><div id="reward-container"><span class="hty-icon-button button-glow" id="reward-button" title="打赏" onclick="var qr = document.getElementById(&quot;qr&quot;); qr.style.display = (qr.style.display === &quot;none&quot;) ? &quot;block&quot; : &quot;none&quot;;"><span class="icon iconify" data-icon="ri:hand-coin-line"></span></span><div id="reward-comment">I'm so cute. Please give me money.</div></div><ul class="post-copyright"><li class="post-copyright-author"><strong>本文作者：</strong>老于真的不老</li><li class="post-copyright-link"><strong>本文链接：</strong><a href="https://carlyuhq.github.io/2026/12/06/LLM-%E6%8E%A8%E7%90%86%E7%B3%BB%E7%BB%9F-%E4%BB%8E-KV-Cache-%E5%88%B0%E6%8A%95%E6%9C%BA%E8%A7%A3%E7%A0%81/" title="LLM 推理系统：从 KV Cache、调度到投机解码">https://carlyuhq.github.io/2026/12/06/LLM-%E6%8E%A8%E7%90%86%E7%B3%BB%E7%BB%9F-%E4%BB%8E-KV-Cache-%E5%88%B0%E6%8A%95%E6%9C%BA%E8%A7%A3%E7%A0%81/</a></li><li class="post-copyright-license"><strong>版权声明：</strong>本博客所有文章除特别声明外，均默认采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh" target="_blank" rel="noopener" title="CC BY-NC-SA 4.0 "><span class="icon iconify" data-icon="ri:creative-commons-line"></span><span class="icon iconify" data-icon="ri:creative-commons-by-line"></span><span class="icon iconify" data-icon="ri:creative-commons-nc-line"></span><span class="icon iconify" data-icon="ri:creative-commons-sa-line"></span></a> 许可协议。</li></ul></article><div class="post-nav"><div class="post-nav-item"></div><div class="post-nav-item"><a class="post-nav-next" href="/Blogs/2026/12/02/AI-%E9%80%9A%E4%BF%A1%E6%A0%88-%E4%BB%8E%E6%95%B0%E6%8D%AE%E5%88%B0%E8%BE%BE-%E5%88%B0%E5%8F%AF%E8%A2%AB%E6%B6%88%E8%B4%B9/" rel="next" title="AI 通信栈：从「数据到达」到「可被消费」的六个问题"><span class="post-nav-text">AI 通信栈：从「数据到达」到「可被消费」的六个问题</span><span class="icon iconify" data-icon="ri:arrow-right-s-line"></span></a></div></div></div><div class="hty-card" id="comment"></div></main><footer class="sidebar-translate" id="footer"><div class="copyright"><span>&copy; 2019 – 2026 </span><span class="with-love" id="animate"><span class="icon iconify" data-icon="ri:cloud-line"></span></span><span class="author"> 老于真的不老</span></div><div class="powered"><span>由 <a href="https://hexo.io" target="_blank" rel="noopener">Hexo</a> 驱动 v7.3.0</span><span class="footer-separator">|</span><span>主题 - <a rel="noopener" href="https://github.com/YunYouJun/hexo-theme-yun" target="_blank"><span>Yun</span></a> v1.10.11</span></div></footer></div><a class="hty-icon-button" id="back-to-top" aria-label="back-to-top" href="#"><span class="icon iconify" data-icon="ri:arrow-up-s-line"></span><svg class="progress-circle-container" viewBox="0 0 100 100"><circle class="progress-circle" id="progressCircle" cx="50" cy="50" r="48" fill="none" stroke="#0078E7" stroke-width="2" stroke-linecap="round"></circle></svg></a></body></html>
